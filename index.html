@@ -1742,14 +1742,17 @@
                     </div>
                   </div>
 
-                  <div className="bg-emerald-50/70 p-2.5 rounded-xl border border-emerald-200 text-[11px] text-emerald-900 space-y-1">
+                 <div className="bg-emerald-50/70 p-2.5 rounded-xl border border-emerald-200 text-[11px] text-emerald-900 space-y-1">
                     <div className="font-bold">🩺 外来自動振り分けルール</div>
                     <ul className="list-disc list-inside text-[10px] text-emerald-800 space-y-0.5">
                       <li>全休・JCHOは終日、午前休・時間休は午前、午後休・時間休は午後から自動除外</li>
                       <li>特定の曜日に偏らないよう均等化</li>
+                      <li>午前・午後の両枠がある曜日（月・金など）の通し担当回数が特定メンバーに偏らないよう抑制</li>
                       <li>同日の午前・午後は同一メンバーが通しで担当し、同じ週での複数日担当を極力回避</li>
                     </ul>
                   </div>
+
+
 
                   <button onClick={runOutpatientAutoAssign} className="w-full py-3 bg-emerald-600 text-white font-bold rounded-xl text-sm shadow-md active:scale-[0.99]">
                     🔒 この条件で {year}年{month + 1}月 の外来を自動割付
