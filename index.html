@@ -773,7 +773,7 @@
         commitSaveLeave();
       };
 
-      const commitManualOncallChange = (dateKey, newMemberId) => {
+            const commitManualOncallChange = (dateKey, newMemberId) => {
         setSwapCandidates(null);
         updateOncalls(prev => {
           const next = { ...prev };
@@ -791,6 +791,9 @@
           localStorage.setItem('oncall_assign_v3', JSON.stringify(next));
           return next;
         });
+        if (!newMemberId) {
+          showToast('オンコールを未割当に戻しました');
+        }
       };
 
       // モーダルからオンコール担当を手動変更した際の休暇重複チェック＆保存
@@ -846,12 +849,30 @@
         updateOutpatients(prev => {
           const next = { ...prev };
           const dayObj = { ...(next[dateKey] || {}) };
-          if (!newMemberId) delete dayObj[slotKey];
-          else dayObj[slotKey] = { memberId: newMemberId, locked: true };
+          if (!newMemberId) {
+            delete dayObj[slotKey];
+            if (docRefHolder.current) {
+              const cloudPatch = {
+                [`outpatients.${dateKey}.${slotKey}`]: firebase.firestore.FieldValue.delete(),
+                updatedAt: Date.now()
+              };
+              if (Object.keys(dayObj).length === 0) {
+                cloudPatch[`outpatients.${dateKey}`] = firebase.firestore.FieldValue.delete();
+              }
+              docRefHolder.current.update(cloudPatch).catch(() => {});
+            }
+          } else {
+            dayObj[slotKey] = { memberId: newMemberId, locked: true };
+          }
           if (Object.keys(dayObj).length === 0) delete next[dateKey];
           else next[dateKey] = dayObj;
+          localStorage.setItem('oncall_outpatients_v3', JSON.stringify(next));
           return next;
         });
+        if (!newMemberId) {
+          const slotLabel = slotKey === 'am' ? '午前外来' : '午後外来';
+          showToast(`${slotLabel}を未割当に戻しました`);
+        }
       };
 
       // モーダルから外来担当を手動変更した際の休暇重複チェック＆保存
