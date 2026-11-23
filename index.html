@@ -982,21 +982,24 @@
         requestPinLock('OC割振', executeAutoAssign);
       };
 
-      // 外来担当自動割付（JCHOの日も終日対象外として除外）
+      // 外来担当自動割付（JCHOの日も終日対象外として除外・AM/PM両枠曜日の比重偏りを抑制）
       const executeOutpatientAutoAssign = () => {
         const nextOp = { ...outpatients };
         const totalCounts = {};
         const dowCounts = {};
         const weeklyCounts = {};
+        const fullDaySlotCounts = {};
 
         members.forEach(m => {
           totalCounts[m.id] = 0;
           dowCounts[m.id] = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
           weeklyCounts[m.id] = {};
+          fullDaySlotCounts[m.id] = 0;
         });
 
         const monthDays = calendarCells.filter(Boolean);
 
+        // ロック済み枠の集計（同日にAM・PM両方同じメンバーがロックされている場合は両枠日として加算）
         monthDays.forEach(c => {
           const cur = nextOp[c.key] || {};
           const nextDayObj = {};
@@ -1009,6 +1012,12 @@
               lockedMids.add(mid);
             }
           });
+          const hasBothLockedSame =
+            cur.am?.locked && cur.pm?.locked &&
+            cur.am?.memberId && cur.am.memberId === cur.pm.memberId;
+          if (hasBothLockedSame) {
+            fullDaySlotCounts[cur.am.memberId] = (fullDaySlotCounts[cur.am.memberId] || 0) + 1;
+          }
           lockedMids.forEach(mid => {
             if (dowCounts[mid]) dowCounts[mid][c.dow] = (dowCounts[mid][c.dow] || 0) + 1;
             if (!weeklyCounts[mid]) weeklyCounts[mid] = {};
@@ -1019,6 +1028,12 @@
         });
 
         const activeSlotsCount = (outpatientSlots.am?.length || 0) + (outpatientSlots.pm?.length || 0);
+        const totalFullDaySlotsInMonth = monthDays.filter(c => {
+          if (!MON_FRI.includes(c.dow) || c.holiday) return false;
+          return (outpatientSlots.am || []).includes(c.dow) && (outpatientSlots.pm || []).includes(c.dow);
+        }).length;
+        const activeOpMembersCount = Math.max(1, members.filter(m => m.outpatientActive !== false).length);
+        const avgFullDayTarget = totalFullDaySlotsInMonth / activeOpMembersCount;
 
         monthDays.forEach(cell => {
           if (!MON_FRI.includes(cell.dow) || cell.holiday) return;
@@ -1032,6 +1047,9 @@
 
           if (!needAm && !needPm) return;
 
+          // この日にAM・PM両方とも通しで割り当てるか（月・金など両枠有効日の比重判定に使用）
+          const willAssignBothSlots = amEnabled && pmEnabled && needAm && needPm;
+
           const lockedMid = curDayOp.am?.locked ? curDayOp.am.memberId : (curDayOp.pm?.locked ? curDayOp.pm.memberId : null);
           if (lockedMid) {
             const lType = dayLeaves[lockedMid];
@@ -1040,6 +1058,9 @@
             if (canDoAm && canDoPm) {
               if (needAm) { curDayOp.am = { memberId: lockedMid, locked: false }; totalCounts[lockedMid] = (totalCounts[lockedMid] || 0) + 1; }
               if (needPm) { curDayOp.pm = { memberId: lockedMid, locked: false }; totalCounts[lockedMid] = (totalCounts[lockedMid] || 0) + 1; }
+              if (willAssignBothSlots) {
+                fullDaySlotCounts[lockedMid] = (fullDaySlotCounts[lockedMid] || 0) + 1;
+              }
               nextOp[cell.key] = curDayOp;
               return;
             }
@@ -1070,6 +1091,15 @@
             const sameDow = dowCounts[m.id]?.[cell.dow] || 0;
             score += sameDow * 360;
 
+            // AM・PM両枠ありの曜日（月・金など）を通し担当する場合、両枠担当回数の偏りを強く抑制
+            if (willAssignBothSlots) {
+              const curFullCount = fullDaySlotCounts[m.id] || 0;
+              score += curFullCount * 520;
+              if (curFullCount >= Math.ceil(avgFullDayTarget)) {
+                score += 650;
+              }
+            }
+
             score += Math.random() * 5;
             return { member: m, score };
           });
@@ -1079,6 +1109,9 @@
 
           if (needAm) { curDayOp.am = { memberId: chosen.id, locked: false }; totalCounts[chosen.id] = (totalCounts[chosen.id] || 0) + 1; }
           if (needPm) { curDayOp.pm = { memberId: chosen.id, locked: false }; totalCounts[chosen.id] = (totalCounts[chosen.id] || 0) + 1; }
+          if (willAssignBothSlots) {
+            fullDaySlotCounts[chosen.id] = (fullDaySlotCounts[chosen.id] || 0) + 1;
+          }
           if (dowCounts[chosen.id]) dowCounts[chosen.id][cell.dow] = (dowCounts[chosen.id][cell.dow] || 0) + 1;
           if (!weeklyCounts[chosen.id]) weeklyCounts[chosen.id] = {};
           weeklyCounts[chosen.id][cell.weekIndex] = (weeklyCounts[chosen.id][cell.weekIndex] || 0) + 1;
