@@ -1202,27 +1202,43 @@
         setTimeout(() => window.location.reload(), 600);
       };
 
-      // 月間集計（OC・外来・JCHO）
+      // 月間集計（OC・外来・JCHO・カレンダーと完全同期）
       const monthlyStats = useMemo(() => {
         const stats = {};
-        members.forEach(m => { stats[m.id] = { oncall: 0, fri: 0, jcho: 0, opDays: 0, opSlots: 0 }; });
-        calendarCells.filter(Boolean).forEach(c => {
-          const oc = oncalls[c.key]?.memberId;
-          if (oc && stats[oc]) { stats[oc].oncall += 1; if (c.dow === 5) stats[oc].fri += 1; }
+        members.forEach(m => {
+          stats[m.id] = { oncall: 0, fri: 0, jcho: 0, opDays: 0, opSlots: 0 };
+        });
+
+        const validCells = calendarCells.filter(Boolean);
+        validCells.forEach(c => {
+          const ocMid = oncalls[c.key]?.memberId;
+          if (ocMid && stats[ocMid]) {
+            stats[ocMid].oncall += 1;
+            if (c.dow === 5) stats[ocMid].fri += 1;
+          }
+
           const opDay = outpatients[c.key] || {};
           const amMid = opDay.am?.memberId;
           const pmMid = opDay.pm?.memberId;
           if (amMid && stats[amMid]) stats[amMid].opSlots += 1;
           if (pmMid && stats[pmMid]) stats[pmMid].opSlots += 1;
-          const dayMids = new Set([amMid, pmMid].filter(Boolean));
-          dayMids.forEach(mid => { if (stats[mid]) stats[mid].opDays += 1; });
 
-          Object.entries(leaves[c.key] || {}).forEach(([mid, type]) => {
-            if (stats[mid] && type === 'jcho') stats[mid].jcho += 1;
+          const dayOpMids = new Set([amMid, pmMid].filter(Boolean));
+          dayOpMids.forEach(mid => {
+            if (stats[mid]) stats[mid].opDays += 1;
+          });
+
+          const dayLeaves = leaves[c.key] || {};
+          Object.entries(dayLeaves).forEach(([mid, type]) => {
+            if (stats[mid] && type === 'jcho') {
+              stats[mid].jcho += 1;
+            }
           });
         });
+
         return stats;
       }, [members, calendarCells, oncalls, outpatients, leaves]);
+
 
       const slideClass = slideAnim.dir === 'next' ? 'anim-slide-next' : slideAnim.dir === 'prev' ? 'anim-slide-prev' : '';
       const orderedRuleKeys = rules.ruleOrder || DEFAULT_RULE_ORDER;
