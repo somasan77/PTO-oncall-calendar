@@ -209,7 +209,6 @@
         const now = new Date();
         return new Date(now.getFullYear(), now.getMonth(), 1);
       });
-
       const [slideAnim, setSlideAnim] = useState({ dir: '', seq: 0 });
       const [toastMsg, setToastMsg] = useState(null);
 
@@ -358,4 +357,1978 @@
             const db = firebase.firestore(app);
             await auth.signInAnonymously();
 
-            unsubscribeAuth = auth
+            unsubscribeAuth = auth.onAuthStateChanged((user) => {
+              if (!user) return;
+              const sharedDocRef = db.collection('calendars').doc('shared_main');
+              docRefHolder.current = sharedDocRef;
+
+              unsubscribeBackups = sharedDocRef.collection('backups').onSnapshot((bkSnap) => {
+                const cloudBks = {};
+                bkSnap.forEach(doc => { cloudBks[doc.id] = doc.data(); });
+                if (Object.keys(cloudBks).length > 0) {
+                  setBackups(prev => ({ ...prev, ...cloudBks }));
+                }
+              }, () => {});
+
+              unsubscribeSnapshot = sharedDocRef.onSnapshot(
+                (snapshot) => {
+                  setSyncStatus('connected'); setSyncErrorDetail('');
+                  if (snapshot.exists) {
+                    const data = snapshot.data();
+                    const normMems = data.members ? normalizeMembers(data.members) : members;
+                    const normRules = data.rules ? normalizeRules(data.rules) : rules;
+                    if (data.members) setMembers(normMems);
+                    if (data.leaves !== undefined) setLeaves(data.leaves || {});
+                    if (data.oncalls !== undefined) setOncalls(data.oncalls || {});
+                    if (data.outpatients !== undefined) setOutpatients(data.outpatients || {});
+                    if (data.outpatientSlots) setOutpatientSlots(data.outpatientSlots);
+                    if (data.targetDays) setTargetDays(data.targetDays);
+                    if (data.rules) setRules(normRules);
+
+                    if (!dailyBackupDoneRef.current) {
+                      dailyBackupDoneRef.current = true;
+                      sharedDocRef.collection('backups').doc(todayKey).get().then((bkDoc) => {
+                        if (!bkDoc.exists) {
+                          createBackupSnapshot(todayKey, {
+                            members: normMems,
+                            leaves: data.leaves || {},
+                            oncalls: data.oncalls || {},
+                            outpatients: data.outpatients || {},
+                            outpatientSlots: data.outpatientSlots || DEFAULT_OUTPATIENT_SLOTS,
+                            targetDays: data.targetDays || [1, 2, 3, 4, 5],
+                            rules: normRules
+                          }, true);
+                        }
+                      }).catch(() => {});
+                    }
+                  } else {
+                    sharedDocRef.set({ members, leaves, oncalls, outpatients, outpatientSlots, targetDays, rules, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+                  }
+                },
+                (err) => { setSyncStatus('error'); setSyncErrorDetail(err.message || '同期エラー'); }
+              );
+            });
+          } catch (err) { setSyncStatus('error'); setSyncErrorDetail(err.message || '初期化エラー'); }
+        }
+        initCloudSync();
+        return () => {
+          if (unsubscribeSnapshot) unsubscribeSnapshot();
+          if (unsubscribeBackups) unsubscribeBackups();
+          if (unsubscribeAuth) unsubscribeAuth();
+        };
+      }, []);
+
+      const pushToCloud = (patch) => {
+        if (docRefHolder.current) docRefHolder.current.set({ ...patch, updatedAt: Date.now() }, { merge: true }).catch(() => {});
+      };
+
+      const updateMembers = (fn) => setMembers(p => { const n = normalizeMembers(typeof fn === 'function' ? fn(p) : fn); pushToCloud({ members: n }); return n; });
+      const updateLeaves = (fn) => setLeaves(p => { const n = typeof fn === 'function' ? fn(p) : fn; localStorage.setItem('oncall_leaves_v3', JSON.stringify(n)); pushToCloud({ leaves: n }); return n; });
+      const updateOncalls = (fn) => setOncalls(p => { const n = typeof fn === 'function' ? fn(p) : fn; localStorage.setItem('oncall_assign_v3', JSON.stringify(n)); pushToCloud({ oncalls: n }); return n; });
+      const updateOutpatients = (fn) => setOutpatients(p => { const n = typeof fn === 'function' ? fn(p) : fn; localStorage.setItem('oncall_outpatients_v3', JSON.stringify(n)); pushToCloud({ outpatients: n }); return n; });
+      const updateOutpatientSlots = (fn) => setOutpatientSlots(p => { const n = typeof fn === 'function' ? fn(p) : fn; pushToCloud({ outpatientSlots: n }); return n; });
+      const updateTargetDays = (fn) => setTargetDays(p => { const n = typeof fn === 'function' ? fn(p) : fn; pushToCloud({ targetDays: n }); return n; });
+      const updateRules = (fn) => setRules(p => { const n = normalizeRules(typeof fn === 'function' ? fn(p) : fn); pushToCloud({ rules: n }); return n; });
+
+      const restoreFromBackup = (dateKey) => {
+        const bk = backups[dateKey];
+        if (!bk || !bk.data) { showToast('バックアップデータが見つかりません'); return; }
+
+        openConfirmDialog({
+          title: '⏱ バックアップの復元',
+          message: `${dateKey}（${bk.savedAt} 保存）のバックアップ状態に復元しますか？\n※現在のデータは上書きされます。`,
+          confirmLabel: '復元する',
+          confirmColor: 'bg-amber-500',
+          onConfirm: () => {
+            const d = bk.data;
+            const nextMembers = normalizeMembers(d.members || DEFAULT_MEMBERS);
+            const nextLeaves = d.leaves || {};
+            const nextOncalls = d.oncalls || {};
+            const nextOutpatients = d.outpatients || {};
+            const nextSlots = d.outpatientSlots || DEFAULT_OUTPATIENT_SLOTS;
+            const nextTargetDays = d.targetDays || [1, 2, 3, 4, 5];
+            const nextRules = normalizeRules(d.rules || DEFAULT_RULES);
+
+            setMembers(nextMembers);
+            setLeaves(nextLeaves);
+            setOncalls(nextOncalls);
+            setOutpatients(nextOutpatients);
+            setOutpatientSlots(nextSlots);
+            setTargetDays(nextTargetDays);
+            setRules(nextRules);
+
+            pushToCloud({
+              members: nextMembers,
+              leaves: nextLeaves,
+              oncalls: nextOncalls,
+              outpatients: nextOutpatients,
+              outpatientSlots: nextSlots,
+              targetDays: nextTargetDays,
+              rules: nextRules
+            });
+
+            showToast(`${dateKey} の状態に復元しました`);
+          }
+        });
+      };
+
+      const downloadBackupFile = () => {
+        const todayKey = getTodayDateString();
+        const payload = {
+          exportedAt: new Date().toLocaleString('ja-JP'),
+          data: { members, leaves, oncalls, outpatients, outpatientSlots, targetDays, rules }
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `backup_pto_oncall_${todayKey}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('バックアップファイルを保存しました');
+      };
+
+      const handleImportBackupFile = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          try {
+            const parsed = JSON.parse(ev.target.result);
+            const d = parsed.data || parsed;
+            if (!d.members && !d.leaves) throw new Error('Invalid format');
+            const nextMembers = normalizeMembers(d.members || DEFAULT_MEMBERS);
+            const nextLeaves = d.leaves || {};
+            const nextOncalls = d.oncalls || {};
+            const nextOutpatients = d.outpatients || {};
+            const nextSlots = d.outpatientSlots || DEFAULT_OUTPATIENT_SLOTS;
+            const nextTargetDays = d.targetDays || [1, 2, 3, 4, 5];
+            const nextRules = normalizeRules(d.rules || DEFAULT_RULES);
+
+            setMembers(nextMembers); setLeaves(nextLeaves); setOncalls(nextOncalls);
+            setOutpatients(nextOutpatients); setOutpatientSlots(nextSlots);
+            setTargetDays(nextTargetDays); setRules(nextRules);
+            pushToCloud({ members: nextMembers, leaves: nextLeaves, oncalls: nextOncalls, outpatients: nextOutpatients, outpatientSlots: nextSlots, targetDays: nextTargetDays, rules: nextRules });
+            showToast('ファイルからデータを復元しました');
+          } catch (err) {
+            showToast('ファイルの形式が正しくありません');
+          }
+        };
+        reader.readAsText(file);
+        e.target.value = '';
+      };
+
+      const moveRuleOrder = (idx, dir) => {
+        updateRules(prev => {
+          const order = [...(prev.ruleOrder || DEFAULT_RULE_ORDER)];
+          const t = idx + dir;
+          if (t < 0 || t >= order.length) return prev;
+          [order[idx], order[t]] = [order[t], order[idx]];
+          return { ...prev, ruleOrder: order };
+        });
+      };
+
+      const year = currentDate.getFullYear();
+      const month = currentDate.getMonth();
+      const todayDateString = getTodayDateString();
+
+      const changeMonth = (delta) => {
+        setSlideAnim(p => ({ dir: delta > 0 ? 'next' : 'prev', seq: p.seq + 1 }));
+        setCurrentDate(new Date(year, month + delta, 1));
+      };
+
+      const handleTouchStart = (e) => { touchStartX.current = e.touches[0].clientX; touchStartY.current = e.touches[0].clientY; didSwipeRef.current = false; };
+      const handleTouchEnd = (e) => {
+        if (touchStartX.current === null) return;
+        const dx = e.changedTouches[0].clientX - touchStartX.current;
+        const dy = e.changedTouches[0].clientY - touchStartY.current;
+        if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) { didSwipeRef.current = true; changeMonth(dx < 0 ? 1 : -1); }
+        touchStartX.current = null; touchStartY.current = null;
+      };
+
+      const calendarCells = useMemo(() => {
+        const startOffset = new Date(year, month, 1).getDay();
+        const totalDays = new Date(year, month + 1, 0).getDate();
+        const cells = Array(startOffset).fill(null);
+        for (let d = 1; d <= totalDays; d++) {
+          const key = `${year}-${String(month + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+          const dow = new Date(year, month, d).getDay();
+          cells.push({ day: d, key, dow, weekIndex: Math.floor((startOffset + d - 1) / 7), holiday: HOLIDAYS_JP[key] || null });
+        }
+        while (cells.length % 7 !== 0) cells.push(null);
+        return cells;
+      }, [year, month]);
+
+      const calendarRowCount = Math.ceil(calendarCells.length / 7);
+
+      // オンコール不整合の具体的な理由リストを取得
+      const getOncallConflictReasons = (dateKey, memberId) => {
+        if (!memberId || !dateKey) return [];
+        const reasons = [];
+        const [yStr, mStr, dStr] = dateKey.split('-');
+        const dateLabel = `${Number(mStr)}/${Number(dStr)}`;
+        const lType = leaves[dateKey]?.[memberId];
+
+        if (lType) {
+          const tObj = LEAVE_TYPES.find(t => t.id === lType);
+          const tLabel = tObj ? tObj.label : lType;
+          if (lType === 'full' || lType === 'jcho' || lType === 'ng') {
+            reasons.push(`${dateLabel}当日に「${tLabel}」が登録されています`);
+          } else if (rules.excludePmLeave && lType.startsWith('pm')) {
+            reasons.push(`${dateLabel}当日に「${tLabel}」が登録されています（午後休除外ルール）`);
+          } else if (rules.excludeAmLeave && lType.startsWith('am')) {
+            reasons.push(`${dateLabel}当日に「${tLabel}」が登録されています（午前休除外ルール）`);
+          }
+        }
+
+        if (rules.avoidBeforeFullLeave) {
+          const nextObj = new Date(Number(yStr), Number(mStr) - 1, Number(dStr) + 1);
+          const nextKey = `${nextObj.getFullYear()}-${String(nextObj.getMonth() + 1).padStart(2, '0')}-${String(nextObj.getDate()).padStart(2, '0')}`;
+          if (leaves[nextKey]?.[memberId] === 'full') {
+            reasons.push(`翌日(${nextObj.getMonth() + 1}/${nextObj.getDate()})に「全日有休」が登録されています（全休前日回避ルール）`);
+          }
+        }
+        return reasons;
+      };
+
+      const hasOncallConflict = (dateKey, memberId) => getOncallConflictReasons(dateKey, memberId).length > 0;
+
+      // 外来不整合の具体的な理由リストを取得
+      const getOutpatientConflictReasons = (dateKey, slot, memberId) => {
+        if (!memberId || !dateKey) return [];
+        const lType = leaves[dateKey]?.[memberId];
+        if (!lType) return [];
+        const [, mStr, dStr] = dateKey.split('-');
+        const dateLabel = `${Number(mStr)}/${Number(dStr)}`;
+        const tObj = LEAVE_TYPES.find(t => t.id === lType);
+        const tLabel = tObj ? tObj.label : lType;
+        const slotLabel = slot === 'am' ? '午前外来' : '午後外来';
+
+        if (lType === 'full' || lType === 'jcho') {
+          return [`${dateLabel}当日に「${tLabel}」が登録されているため${slotLabel}と干渉しています`];
+        }
+        if (slot === 'am' && lType.startsWith('am')) {
+          return [`${dateLabel}当日に「${tLabel}」が登録されているため午前外来と干渉しています`];
+        }
+        if (slot === 'pm' && lType.startsWith('pm')) {
+          return [`${dateLabel}当日に「${tLabel}」が登録されているため午後外来と干渉しています`];
+        }
+        return [];
+      };
+
+      // 日付モーダル内の「⚠️干渉内容を見る」「⚠️詳細」タップ時にカスタムダイアログで表示
+      const showConflictDetailDialog = (e, subtitle, reasons) => {
+        if (e) e.stopPropagation();
+        if (!reasons || reasons.length === 0) return;
+        openAlertDialog({
+          title: '⚠️ ルール逸脱・干渉の内容',
+          subtitle,
+          items: reasons
+        });
+      };
+
+      // 指定メンバーが指定日にオンコール可能か判定
+      const canMemberTakeOncallOnDate = (memberId, cell) => {
+        const mem = members.find(m => m.id === memberId);
+        if (!mem || !mem.active) return false;
+        if (!(mem.workDays || []).includes(cell.dow)) return false;
+        if (hasOncallConflict(cell.key, memberId)) return false;
+        return true;
+      };
+
+      // 🔄 交替ボタンタップ時：確認ダイアログなしで即座に交替候補日を表示（再タップで閉じる）
+      const handleRequestOncallSwap = (dateKey) => {
+        if (swapCandidates !== null) {
+          setSwapCandidates(null);
+          return;
+        }
+        const curOc = oncalls[dateKey];
+        if (!curOc || !curOc.memberId) return;
+        const [, , dStr] = dateKey.split('-');
+
+        const sourceDayNum = Number(dStr);
+        const sourceCell = calendarCells.find(c => c && c.key === dateKey);
+        if (!sourceCell) return;
+
+        const candidates = [];
+        calendarCells.filter(Boolean).forEach(cell => {
+          if (cell.key === dateKey) return;
+          const targetOc = oncalls[cell.key];
+          if (!targetOc || !targetOc.memberId) return;
+          if (targetOc.memberId === curOc.memberId) return;
+
+          const targetMem = members.find(m => m.id === targetOc.memberId);
+          if (!targetMem) return;
+
+          const canSourceGoTarget = canMemberTakeOncallOnDate(curOc.memberId, cell);
+          const canTargetGoSource = canMemberTakeOncallOnDate(targetOc.memberId, sourceCell);
+
+          if (canSourceGoTarget && canTargetGoSource) {
+            const diffDays = Math.abs(cell.day - sourceDayNum);
+            candidates.push({
+              dateKey: cell.key,
+              day: cell.day,
+              dow: cell.dow,
+              memberId: targetMem.id,
+              memberName: targetMem.name,
+              diffDays,
+              locked: !!targetOc.locked
+            });
+          }
+        });
+
+        candidates.sort((a, b) => a.diffDays - b.diffDays);
+        setSwapCandidates(candidates);
+      };
+
+      // 候補リストから選んだ日付とオンコール担当を入れ替えて登録
+      const executeOncallSwap = (targetCandidate) => {
+        if (!selectedDateKey || !targetCandidate) return;
+        const sourceOc = oncalls[selectedDateKey];
+        const targetOc = oncalls[targetCandidate.dateKey];
+        if (!sourceOc || !targetOc) return;
+
+        const sourceMem = members.find(m => m.id === sourceOc.memberId);
+        const [, mStr1, dStr1] = selectedDateKey.split('-');
+        const [, mStr2, dStr2] = targetCandidate.dateKey.split('-');
+
+        updateOncalls(prev => ({
+          ...prev,
+          [selectedDateKey]: { memberId: targetOc.memberId, locked: true },
+          [targetCandidate.dateKey]: { memberId: sourceOc.memberId, locked: true }
+        }));
+
+        setSwapCandidates(null);
+        showToast(`${Number(mStr1)}/${Number(dStr1)}(${sourceMem?.name || ''}) ⇄ ${Number(mStr2)}/${Number(dStr2)}(${targetCandidate.memberName}) を交替しました`);
+      };
+
+      const handleDateTap = (cell) => {
+        if (didSwipeRef.current) { didSwipeRef.current = false; return; }
+        if (!cell) return;
+        setSwapCandidates(null);
+        setSelectedDateKey(cell.key);
+        if (members.length > 0 && !formMemberId) setFormMemberId(members[0].id);
+      };
+
+      const commitSaveLeave = () => {
+        if (!selectedDateKey || !formMemberId) return;
+        updateLeaves(prev => {
+          const dayData = { ...(prev[selectedDateKey] || {}) };
+          if (formLeaveType === 'clear') delete dayData[formMemberId];
+          else dayData[formMemberId] = formLeaveType;
+          return { ...prev, [selectedDateKey]: dayData };
+        });
+        showToast('登録しました');
+        setSelectedDateKey(null);
+      };
+
+      // 休暇・予定登録時の不整合確認付き保存処理
+      const saveLeaveAndClose = () => {
+        if (!selectedDateKey || !formMemberId) return;
+
+        if (formLeaveType !== 'clear') {
+          const conflicts = [];
+          const [, mStr, dStr] = selectedDateKey.split('-');
+          const dateLabel = `${Number(mStr)}/${Number(dStr)}`;
+
+          const oc = oncalls[selectedDateKey];
+          if (oc && oc.memberId === formMemberId) {
+            const isConflict =
+              formLeaveType === 'full' ||
+              formLeaveType === 'jcho' ||
+              formLeaveType === 'ng' ||
+              (rules.excludePmLeave && formLeaveType.startsWith('pm')) ||
+              (rules.excludeAmLeave && formLeaveType.startsWith('am'));
+            if (isConflict) {
+              conflicts.push(`${dateLabel}はオンコール担当になっています`);
+            }
+          }
+
+          if (formLeaveType === 'full' && rules.avoidBeforeFullLeave) {
+            const curObj = new Date(Number(selectedDateKey.slice(0, 4)), Number(mStr) - 1, Number(dStr));
+            const prevObj = new Date(curObj.getFullYear(), curObj.getMonth(), curObj.getDate() - 1);
+            const prevKey = `${prevObj.getFullYear()}-${String(prevObj.getMonth() + 1).padStart(2, '0')}-${String(prevObj.getDate()).padStart(2, '0')}`;
+            if (oncalls[prevKey]?.memberId === formMemberId) {
+              conflicts.push(`前日(${prevObj.getMonth() + 1}/${prevObj.getDate()})がオンコール担当になっています（全日有休の前日）`);
+            }
+          }
+
+          const op = outpatients[selectedDateKey];
+          if (op) {
+            const amConflict = op.am?.memberId === formMemberId && (formLeaveType === 'full' || formLeaveType === 'jcho' || formLeaveType.startsWith('am'));
+            const pmConflict = op.pm?.memberId === formMemberId && (formLeaveType === 'full' || formLeaveType === 'jcho' || formLeaveType.startsWith('pm'));
+            if (amConflict && pmConflict) conflicts.push(`${dateLabel}は外来担当（午前・午後）になっています`);
+            else if (amConflict) conflicts.push(`${dateLabel}は午前外来担当になっています`);
+            else if (pmConflict) conflicts.push(`${dateLabel}は午後外来担当になっています`);
+          }
+
+          if (conflicts.length > 0) {
+            openConfirmDialog({
+              title: '⚠️ 担当との重複確認',
+              message: `${conflicts.join('、')}がこのまま登録しますか？`,
+              confirmLabel: 'このまま登録',
+              confirmColor: 'bg-rose-600',
+              onConfirm: commitSaveLeave
+            });
+            return;
+          }
+        }
+
+        commitSaveLeave();
+      };
+
+      const commitManualOncallChange = (dateKey, newMemberId) => {
+        setSwapCandidates(null);
+        updateOncalls(prev => {
+          const next = { ...prev };
+          if (!newMemberId) {
+            delete next[dateKey];
+            if (docRefHolder.current) {
+              docRefHolder.current.update({
+                [`oncalls.${dateKey}`]: firebase.firestore.FieldValue.delete(),
+                updatedAt: Date.now()
+              }).catch(() => {});
+            }
+          } else {
+            next[dateKey] = { memberId: newMemberId, locked: true };
+          }
+          localStorage.setItem('oncall_assign_v3', JSON.stringify(next));
+          return next;
+        });
+        if (!newMemberId) {
+          showToast('オンコールを未割当に戻しました');
+        }
+      };
+
+      // モーダルからオンコール担当を手動変更した際の休暇重複チェック＆保存
+      const handleManualOncallChange = (dateKey, newMemberId) => {
+        if (newMemberId) {
+          const mem = members.find(m => m.id === newMemberId);
+          const memName = mem ? mem.name : '';
+          const [yStr, mStr, dStr] = dateKey.split('-');
+          const dateLabel = `${Number(mStr)}/${Number(dStr)}`;
+          const warnings = [];
+
+          const lType = leaves[dateKey]?.[newMemberId];
+          if (lType) {
+            const tObj = LEAVE_TYPES.find(t => t.id === lType);
+            const tLabel = tObj ? tObj.label : lType;
+            const isStrictConflict =
+              lType === 'full' ||
+              lType === 'jcho' ||
+              lType === 'ng' ||
+              (rules.excludePmLeave && lType.startsWith('pm')) ||
+              (rules.excludeAmLeave && lType.startsWith('am'));
+            if (isStrictConflict) {
+              warnings.push(`${dateLabel}に「${tLabel}」が登録されています`);
+            } else {
+              warnings.push(`${dateLabel}に「${tLabel}」が登録されています（ルール上は割付可）`);
+            }
+          }
+
+          if (rules.avoidBeforeFullLeave) {
+            const nextObj = new Date(Number(yStr), Number(mStr) - 1, Number(dStr) + 1);
+            const nextKey = `${nextObj.getFullYear()}-${String(nextObj.getMonth() + 1).padStart(2, '0')}-${String(nextObj.getDate()).padStart(2, '0')}`;
+            if (leaves[nextKey]?.[newMemberId] === 'full') {
+              warnings.push(`翌日(${nextObj.getMonth() + 1}/${nextObj.getDate()})に「全日有休」が登録されています`);
+            }
+          }
+
+          if (warnings.length > 0) {
+            openConfirmDialog({
+              title: '⚠️ オンコール担当の確認',
+              message: `${memName}は${warnings.join('、')}が、このままオンコール担当に設定しますか？`,
+              confirmLabel: 'このまま設定',
+              confirmColor: 'bg-indigo-600',
+              onConfirm: () => commitManualOncallChange(dateKey, newMemberId)
+            });
+            return;
+          }
+        }
+
+        commitManualOncallChange(dateKey, newMemberId);
+      };
+
+      const commitManualOutpatientChange = (dateKey, slotKey, newMemberId) => {
+        updateOutpatients(prev => {
+          const next = { ...prev };
+          const dayObj = { ...(next[dateKey] || {}) };
+          if (!newMemberId) {
+            delete dayObj[slotKey];
+            if (docRefHolder.current) {
+              const cloudPatch = {
+                [`outpatients.${dateKey}.${slotKey}`]: firebase.firestore.FieldValue.delete(),
+                updatedAt: Date.now()
+              };
+              if (Object.keys(dayObj).length === 0) {
+                cloudPatch[`outpatients.${dateKey}`] = firebase.firestore.FieldValue.delete();
+              }
+              docRefHolder.current.update(cloudPatch).catch(() => {});
+            }
+          } else {
+            dayObj[slotKey] = { memberId: newMemberId, locked: true };
+          }
+          if (Object.keys(dayObj).length === 0) delete next[dateKey];
+          else next[dateKey] = dayObj;
+          localStorage.setItem('oncall_outpatients_v3', JSON.stringify(next));
+          return next;
+        });
+        if (!newMemberId) {
+          const slotLabel = slotKey === 'am' ? '午前外来' : '午後外来';
+          showToast(`${slotLabel}を未割当に戻しました`);
+        }
+      };
+
+      // モーダルから外来担当を手動変更した際の休暇重複チェック＆保存
+      const handleManualOutpatientChange = (dateKey, slotKey, newMemberId) => {
+        if (newMemberId) {
+          const mem = members.find(m => m.id === newMemberId);
+          const memName = mem ? mem.name : '';
+          const [, mStr, dStr] = dateKey.split('-');
+          const dateLabel = `${Number(mStr)}/${Number(dStr)}`;
+          const slotLabel = slotKey === 'am' ? '午前外来' : '午後外来';
+
+          const lType = leaves[dateKey]?.[newMemberId];
+          if (lType) {
+            const tObj = LEAVE_TYPES.find(t => t.id === lType);
+            const tLabel = tObj ? tObj.label : lType;
+            const isConflict =
+              lType === 'full' ||
+              lType === 'jcho' ||
+              (slotKey === 'am' && lType.startsWith('am')) ||
+              (slotKey === 'pm' && lType.startsWith('pm'));
+
+            if (isConflict) {
+              openConfirmDialog({
+                title: '⚠️ 外来担当の確認',
+                message: `${memName}は${dateLabel}に「${tLabel}」が登録されていますが、このまま${slotLabel}担当に設定しますか？`,
+                confirmLabel: 'このまま設定',
+                confirmColor: 'bg-emerald-600',
+                onConfirm: () => commitManualOutpatientChange(dateKey, slotKey, newMemberId)
+              });
+              return;
+            }
+          }
+        }
+
+        commitManualOutpatientChange(dateKey, slotKey, newMemberId);
+      };
+
+      const commitRemoveLeaveEntry = (dateKey, memberId) => {
+        updateLeaves(prev => {
+          const dayData = { ...(prev[dateKey] || {}) };
+          delete dayData[memberId];
+          return { ...prev, [dateKey]: dayData };
+        });
+      };
+
+      const removeLeaveEntry = (dateKey, memberId) => {
+        requestPinLock('有給削除', () => commitRemoveLeaveEntry(dateKey, memberId));
+      };
+
+      // オンコール自動割付（JCHOの日も終日対象外として除外）
+      const executeAutoAssign = () => {
+        const nextOncalls = { ...oncalls };
+        const counts = {}, fridayCounts = {}, weeklyCounts = {};
+        members.forEach(m => { counts[m.id] = 0; fridayCounts[m.id] = 0; weeklyCounts[m.id] = {}; });
+
+        const monthDays = calendarCells.filter(Boolean);
+        monthDays.forEach(c => {
+          const cur = nextOncalls[c.key];
+          if (cur && cur.locked && cur.memberId) {
+            counts[cur.memberId] = (counts[cur.memberId] || 0) + 1;
+            if (c.dow === 5) fridayCounts[cur.memberId] = (fridayCounts[cur.memberId] || 0) + 1;
+            if (!weeklyCounts[cur.memberId]) weeklyCounts[cur.memberId] = {};
+            weeklyCounts[cur.memberId][c.weekIndex] = (weeklyCounts[cur.memberId][c.weekIndex] || 0) + 1;
+          } else {
+            delete nextOncalls[c.key];
+          }
+        });
+
+        const order = rules.ruleOrder || DEFAULT_RULE_ORDER;
+        const priorityWeights = [2000, 900, 400, 180];
+
+        monthDays.forEach((cell, idx) => {
+          if (nextOncalls[cell.key]?.locked || !targetDays.includes(cell.dow) || cell.holiday) return;
+          const dayLeaves = leaves[cell.key] || {};
+          const nextCell = monthDays[idx + 1];
+          const nextDayLeaves = nextCell ? (leaves[nextCell.key] || {}) : {};
+
+          const baseCandidates = members.filter(m => {
+            if (!m.active || !(m.workDays || []).includes(cell.dow)) return false;
+            const lType = dayLeaves[m.id];
+            return lType !== 'full' && lType !== 'ng' && lType !== 'jcho';
+          });
+          if (baseCandidates.length === 0) return;
+
+          const strictFiltered = baseCandidates.filter(m => {
+            const lType = dayLeaves[m.id];
+            if (rules.excludePmLeave && lType && lType.startsWith('pm')) return false;
+            if (rules.excludeAmLeave && lType && lType.startsWith('am')) return false;
+            return true;
+          });
+          const targetPool = strictFiltered.length > 0 ? strictFiltered : baseCandidates;
+
+          const scored = targetPool.map(m => {
+            const workDayRatio = Math.max(1, (m.workDays || []).filter(d => targetDays.includes(d)).length) / Math.max(1, targetDays.length);
+            let score = (counts[m.id] / workDayRatio) * 100;
+            if (cell.dow === 5) score += fridayCounts[m.id] * 45;
+            const lType = dayLeaves[m.id];
+
+            order.forEach((rk, rankIdx) => {
+              if (!rules[rk]) return;
+              const w = priorityWeights[rankIdx] || 150;
+              if (rk === 'excludePmLeave' && lType && lType.startsWith('pm')) score += w * 2;
+              if (rk === 'excludeAmLeave' && lType && lType.startsWith('am')) score += w * 2;
+              if (rk === 'avoidBeforeFullLeave' && nextDayLeaves[m.id] === 'full') score += w;
+              if (rk === 'avoidSameWeekMultiple') {
+                const sw = weeklyCounts[m.id]?.[cell.weekIndex] || 0;
+                if (sw > 0) score += sw * w;
+              }
+            });
+            return { member: m, score: score + Math.random() * 5 };
+          });
+
+          scored.sort((a, b) => a.score - b.score);
+          const chosen = scored[0].member;
+          nextOncalls[cell.key] = { memberId: chosen.id, locked: false };
+          counts[chosen.id] = (counts[chosen.id] || 0) + 1;
+          if (cell.dow === 5) fridayCounts[chosen.id] = (fridayCounts[chosen.id] || 0) + 1;
+          if (!weeklyCounts[chosen.id]) weeklyCounts[chosen.id] = {};
+          weeklyCounts[chosen.id][cell.weekIndex] = (weeklyCounts[chosen.id][cell.weekIndex] || 0) + 1;
+        });
+
+        updateOncalls(nextOncalls);
+        setActiveTab('oncall');
+        showToast(`${month + 1}月のオンコールを自動割付しました`);
+      };
+
+      const runAutoAssign = () => {
+        requestPinLock('OC割振', executeAutoAssign);
+      };
+
+      // 外来担当自動割付（JCHOの日も終日対象外として除外・AM/PM両枠曜日の比重偏りを抑制）
+      const executeOutpatientAutoAssign = () => {
+        const nextOp = { ...outpatients };
+        const totalCounts = {};
+        const dowCounts = {};
+        const weeklyCounts = {};
+        const fullDaySlotCounts = {};
+
+        members.forEach(m => {
+          totalCounts[m.id] = 0;
+          dowCounts[m.id] = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+          weeklyCounts[m.id] = {};
+          fullDaySlotCounts[m.id] = 0;
+        });
+
+        const monthDays = calendarCells.filter(Boolean);
+
+        monthDays.forEach(c => {
+          const cur = nextOp[c.key] || {};
+          const nextDayObj = {};
+          const lockedMids = new Set();
+          ['am', 'pm'].forEach(slot => {
+            if (cur[slot]?.locked && cur[slot]?.memberId) {
+              const mid = cur[slot].memberId;
+              nextDayObj[slot] = cur[slot];
+              totalCounts[mid] = (totalCounts[mid] || 0) + 1;
+              lockedMids.add(mid);
+            }
+          });
+          const hasBothLockedSame =
+            cur.am?.locked && cur.pm?.locked &&
+            cur.am?.memberId && cur.am.memberId === cur.pm.memberId;
+          if (hasBothLockedSame) {
+            fullDaySlotCounts[cur.am.memberId] = (fullDaySlotCounts[cur.am.memberId] || 0) + 1;
+          }
+          lockedMids.forEach(mid => {
+            if (dowCounts[mid]) dowCounts[mid][c.dow] = (dowCounts[mid][c.dow] || 0) + 1;
+            if (!weeklyCounts[mid]) weeklyCounts[mid] = {};
+            weeklyCounts[mid][c.weekIndex] = (weeklyCounts[mid][c.weekIndex] || 0) + 1;
+          });
+          if (Object.keys(nextDayObj).length > 0) nextOp[c.key] = nextDayObj;
+          else delete nextOp[c.key];
+        });
+
+        const activeSlotsCount = (outpatientSlots.am?.length || 0) + (outpatientSlots.pm?.length || 0);
+        const totalFullDaySlotsInMonth = monthDays.filter(c => {
+          if (!MON_FRI.includes(c.dow) || c.holiday) return false;
+          return (outpatientSlots.am || []).includes(c.dow) && (outpatientSlots.pm || []).includes(c.dow);
+        }).length;
+        const activeOpMembersCount = Math.max(1, members.filter(m => m.outpatientActive !== false).length);
+        const avgFullDayTarget = totalFullDaySlotsInMonth / activeOpMembersCount;
+
+        monthDays.forEach(cell => {
+          if (!MON_FRI.includes(cell.dow) || cell.holiday) return;
+          const dayLeaves = leaves[cell.key] || {};
+          const curDayOp = { ...(nextOp[cell.key] || {}) };
+
+          const amEnabled = (outpatientSlots.am || []).includes(cell.dow);
+          const pmEnabled = (outpatientSlots.pm || []).includes(cell.dow);
+          const needAm = amEnabled && !curDayOp.am?.locked;
+          const needPm = pmEnabled && !curDayOp.pm?.locked;
+
+          if (!needAm && !needPm) return;
+
+          const willAssignBothSlots = amEnabled && pmEnabled && needAm && needPm;
+
+          const lockedMid = curDayOp.am?.locked ? curDayOp.am.memberId : (curDayOp.pm?.locked ? curDayOp.pm.memberId : null);
+          if (lockedMid) {
+            const lType = dayLeaves[lockedMid];
+            const canDoAm = !needAm || (lType !== 'full' && lType !== 'jcho' && !(lType && lType.startsWith('am')));
+            const canDoPm = !needPm || (lType !== 'full' && lType !== 'jcho' && !(lType && lType.startsWith('pm')));
+            if (canDoAm && canDoPm) {
+              if (needAm) { curDayOp.am = { memberId: lockedMid, locked: false }; totalCounts[lockedMid] = (totalCounts[lockedMid] || 0) + 1; }
+              if (needPm) { curDayOp.pm = { memberId: lockedMid, locked: false }; totalCounts[lockedMid] = (totalCounts[lockedMid] || 0) + 1; }
+              if (willAssignBothSlots) {
+                fullDaySlotCounts[lockedMid] = (fullDaySlotCounts[lockedMid] || 0) + 1;
+              }
+              nextOp[cell.key] = curDayOp;
+              return;
+            }
+          }
+
+          const candidates = members.filter(m => {
+            if (!m.outpatientActive) return false;
+            if (!(m.outpatientDays || []).includes(cell.dow)) return false;
+            const lType = dayLeaves[m.id];
+            if (lType === 'full' || lType === 'jcho') return false;
+            if (needAm && lType && lType.startsWith('am')) return false;
+            if (needPm && lType && lType.startsWith('pm')) return false;
+            return true;
+          });
+
+          if (candidates.length === 0) return;
+
+          const scored = candidates.map(m => {
+            const availSlots = MON_FRI.reduce((acc, d) => {
+              if (!(m.outpatientDays || []).includes(d)) return acc;
+              return acc + ((outpatientSlots.am || []).includes(d) ? 1 : 0) + ((outpatientSlots.pm || []).includes(d) ? 1 : 0);
+            }, 0);
+            const ratio = Math.max(1, availSlots) / Math.max(1, activeSlotsCount);
+
+            let score = (totalCounts[m.id] / ratio) * 110;
+            const sameWeek = weeklyCounts[m.id]?.[cell.weekIndex] || 0;
+            if (sameWeek > 0) score += sameWeek * 1200;
+            const sameDow = dowCounts[m.id]?.[cell.dow] || 0;
+            score += sameDow * 360;
+
+            if (willAssignBothSlots) {
+              const curFullCount = fullDaySlotCounts[m.id] || 0;
+              score += curFullCount * 520;
+              if (curFullCount >= Math.ceil(avgFullDayTarget)) {
+                score += 650;
+              }
+            }
+
+            score += Math.random() * 5;
+            return { member: m, score };
+          });
+
+          scored.sort((a, b) => a.score - b.score);
+          const chosen = scored[0].member;
+
+          if (needAm) { curDayOp.am = { memberId: chosen.id, locked: false }; totalCounts[chosen.id] = (totalCounts[chosen.id] || 0) + 1; }
+          if (needPm) { curDayOp.pm = { memberId: chosen.id, locked: false }; totalCounts[chosen.id] = (totalCounts[chosen.id] || 0) + 1; }
+          if (willAssignBothSlots) {
+            fullDaySlotCounts[chosen.id] = (fullDaySlotCounts[chosen.id] || 0) + 1;
+          }
+          if (dowCounts[chosen.id]) dowCounts[chosen.id][cell.dow] = (dowCounts[chosen.id][cell.dow] || 0) + 1;
+          if (!weeklyCounts[chosen.id]) weeklyCounts[chosen.id] = {};
+          weeklyCounts[chosen.id][cell.weekIndex] = (weeklyCounts[chosen.id][cell.weekIndex] || 0) + 1;
+
+          if (Object.keys(curDayOp).length > 0) nextOp[cell.key] = curDayOp;
+        });
+
+        updateOutpatients(nextOp);
+        setActiveTab('outpatient');
+        showToast(`${month + 1}月の外来担当を自動割付しました`);
+      };
+
+      const runOutpatientAutoAssign = () => {
+        requestPinLock('外来割振', executeOutpatientAutoAssign);
+      };
+
+      // PDF設定モーダルを開く（現在のタブを初期選択）
+      const openPdfExportModal = () => {
+        setPrintOptions({
+          leave: activeTab === 'leave',
+          oncall: activeTab === 'oncall',
+          outpatient: activeTab === 'outpatient'
+        });
+        setPdfModalOpen(true);
+      };
+
+      const selectedPrintCount = [printOptions.leave, printOptions.oncall, printOptions.outpatient].filter(Boolean).length;
+      const isCombinedPrint = selectedPrintCount > 1;
+
+      const printTitleLabel = useMemo(() => {
+        const parts = [];
+        if (printOptions.leave) parts.push('有給休暇');
+        if (printOptions.oncall) parts.push('オンコール');
+        if (printOptions.outpatient) parts.push('外来');
+        if (parts.length === 0) return '予定表';
+        if (parts.length === 1) {
+          if (printOptions.leave) return '有給休暇予定表';
+          if (printOptions.oncall) return 'オンコール担当表';
+          return '外来担当表';
+        }
+        return `${parts.join('・')} 予定表`;
+      }, [printOptions]);
+
+      const executeExportPDF = () => {
+        if (selectedPrintCount === 0) return;
+        const prevTitle = document.title;
+        document.title = `${year}年${month + 1}月_${printTitleLabel.replace(/\s+/g, '')}`;
+        setPdfModalOpen(false);
+        setTimeout(() => {
+          window.print();
+          setTimeout(() => { document.title = prevTitle; }, 1000);
+        }, 120);
+      };
+
+      const saveCustomFirebaseConfig = () => {
+        const parsed = parseFirebaseConfigInput(customConfigText);
+        if (!parsed || !parsed.apiKey || !parsed.projectId) { showToast('設定形式が正しくありません'); return; }
+        localStorage.setItem('oncall_firebase_config_raw', JSON.stringify(parsed));
+        showToast('保存しました。再接続します...');
+        setTimeout(() => window.location.reload(), 600);
+      };
+
+      const clearCustomFirebaseConfig = () => {
+        localStorage.removeItem('oncall_firebase_config_raw');
+        setCustomConfigText('');
+        showToast('設定をリセットしました');
+        setTimeout(() => window.location.reload(), 600);
+      };
+
+      // 月間集計（OC・外来・JCHO・カレンダーと完全同期）
+      const monthlyStats = useMemo(() => {
+        const stats = {};
+        members.forEach(m => {
+          stats[m.id] = { oncall: 0, fri: 0, jcho: 0, opDays: 0, opSlots: 0 };
+        });
+
+        const validCells = calendarCells.filter(Boolean);
+        validCells.forEach(c => {
+          const ocMid = oncalls[c.key]?.memberId;
+          if (ocMid && stats[ocMid]) {
+            stats[ocMid].oncall += 1;
+            if (c.dow === 5) stats[ocMid].fri += 1;
+          }
+
+          const opDay = outpatients[c.key] || {};
+          const amMid = opDay.am?.memberId;
+          const pmMid = opDay.pm?.memberId;
+          if (amMid && stats[amMid]) stats[amMid].opSlots += 1;
+          if (pmMid && stats[pmMid]) stats[pmMid].opSlots += 1;
+
+          const dayOpMids = new Set([amMid, pmMid].filter(Boolean));
+          dayOpMids.forEach(mid => {
+            if (stats[mid]) stats[mid].opDays += 1;
+          });
+
+          const dayLeaves = leaves[c.key] || {};
+          Object.entries(dayLeaves).forEach(([mid, type]) => {
+            if (stats[mid] && type === 'jcho') {
+              stats[mid].jcho += 1;
+            }
+          });
+        });
+
+        return stats;
+      }, [members, calendarCells, oncalls, outpatients, leaves]);
+
+      const slideClass = slideAnim.dir === 'next' ? 'anim-slide-next' : slideAnim.dir === 'prev' ? 'anim-slide-prev' : '';
+      const orderedRuleKeys = rules.ruleOrder || DEFAULT_RULE_ORDER;
+      const sortedBackupKeys = useMemo(() => Object.keys(backups).sort().reverse(), [backups]);
+
+      return (
+        <div
+          className={`print-container max-w-md mx-auto min-h-screen flex flex-col bg-slate-50 pb-20 select-none overflow-x-hidden ${calendarRowCount >= 6 ? 'print-rows-6' : ''}`}
+          onTouchStart={activeTab !== 'settings' ? handleTouchStart : undefined}
+          onTouchEnd={activeTab !== 'settings' ? handleTouchEnd : undefined}
+        >
+          {toastMsg && (
+            <div className="no-print fixed top-14 left-1/2 -translate-x-1/2 z-50 bg-slate-900/90 text-white text-xs font-bold px-4 py-2 rounded-full shadow-lg pointer-events-none">
+              {toastMsg}
+            </div>
+          )}
+
+          {/* PDF出力時のみ最上部に表示される大見出しヘッダー */}
+          <div className="hidden print:flex items-end justify-between border-b-2 border-slate-900 pb-2 mb-2.5">
+            <div>
+              <div className="text-2xl font-black text-slate-900 tracking-tight">
+                {year}年 {month + 1}月 {printTitleLabel}
+              </div>
+              {isCombinedPrint && (
+                <div className="flex items-center gap-3 mt-1 text-[10px] font-bold text-slate-700">
+                  {printOptions.oncall && <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-400 text-indigo-950">OC: オンコール</span>}
+                  {printOptions.outpatient && <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-400 text-emerald-950">外来(AM/PM): 外来担当</span>}
+                  {printOptions.leave && <span className="px-1.5 py-0.5 rounded bg-rose-100 border border-rose-400 text-rose-950">帯表示: 休暇・JCHO・定時</span>}
+                </div>
+              )}
+            </div>
+            <div className="text-xs font-bold text-slate-600 shrink-0">
+              出力日: {new Date().toLocaleDateString('ja-JP')}
+            </div>
+          </div>
+
+          <header className="no-print bg-white border-b border-slate-200 px-3 py-2.5 sticky top-0 z-20">
+            <div className="relative flex items-center justify-center min-h-[32px]">
+              <div className="absolute left-0 flex items-center">
+                {syncStatus === 'connected' && (
+                  <button onClick={() => { setActiveTab('settings'); setSettingsSubTab('cloud'); }} className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>同期中
+                  </button>
+                )}
+                {syncStatus === 'local' && (
+                  <button onClick={() => { setActiveTab('settings'); setSettingsSubTab('cloud'); }} className="flex items-center gap-1 text-[10px] font-bold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full">⚪ 未同期</button>
+                )}
+                {syncStatus === 'error' && (
+                  <button onClick={() => { setActiveTab('settings'); setSettingsSubTab('cloud'); }} className="flex items-center gap-1 text-[10px] font-bold text-rose-600 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">🔴 エラー</button>
+                )}
+              </div>
+
+              {activeTab !== 'settings' ? (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <button onClick={() => changeMonth(-1)} className="w-7 h-7 flex items-center justify-center rounded-full text-slate-500 active:bg-slate-200 text-xs font-bold">◀</button>
+                    <div key={`title-${slideAnim.seq}`} className={`text-base font-extrabold tracking-tight text-slate-800 ${slideClass}`}>
+                      {year}年 {month + 1}月
+                    </div>
+                    <button onClick={() => changeMonth(1)} className="w-7 h-7 flex items-center justify-center rounded-full text-slate-500 active:bg-slate-200 text-xs font-bold">▶</button>
+                  </div>
+                  <div className="absolute right-0 flex items-center gap-1">
+                    {activeTab === 'oncall' && (
+                      <button onClick={runAutoAssign} className="px-2 py-1.5 text-[11px] font-bold bg-indigo-600 text-white rounded-lg shadow-sm active:scale-95 transition">🔒 OC割振</button>
+                    )}
+                    {activeTab === 'outpatient' && (
+                      <button onClick={runOutpatientAutoAssign} className="px-2 py-1.5 text-[11px] font-bold bg-emerald-600 text-white rounded-lg shadow-sm active:scale-95 transition">🔒 外来割振</button>
+                    )}
+                    <button
+                      onClick={openPdfExportModal}
+                      className="px-2 py-1.5 text-[11px] font-bold bg-slate-800 text-white rounded-lg shadow-sm active:scale-95 transition"
+                      title="PDF出力・印刷"
+                    >
+                      📄 PDF
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="text-base font-extrabold tracking-tight text-slate-800">⚙ 設定・バックアップ</div>
+              )}
+            </div>
+          </header>
+
+          {activeTab !== 'settings' ? (
+            <main key={`cal-${slideAnim.seq}`} className={`p-1.5 flex-1 ${slideClass}`}>
+              {/* カレンダー曜日ヘッダー */}
+              <div className="grid grid-cols-7 bg-slate-300 gap-px border border-slate-300 rounded-t-lg overflow-hidden">
+                {WEEKDAYS.map((w, i) => (
+                  <div key={w} className={`print-grid-header bg-slate-100 text-center py-1 text-[11px] font-extrabold ${i === 0 ? 'text-rose-600' : i === 6 ? 'text-blue-600' : 'text-slate-700'}`}>{w}</div>
+                ))}
+              </div>
+
+              {/* カレンダー本体 */}
+              <div className="grid grid-cols-7 bg-slate-300 gap-px border-x border-b border-slate-300 rounded-b-lg overflow-hidden">
+                {calendarCells.map((cell, idx) => {
+                  if (!cell) return <div key={`empty-${idx}`} className="print-cal-cell bg-slate-50/80 min-h-[82px]" />;
+                  const dayLeaves = leaves[cell.key] || {};
+                  const oncallInfo = oncalls[cell.key];
+                  const oncallMember = members.find(m => m.id === oncallInfo?.memberId);
+                  const ocConflict = oncallMember ? getOncallConflictReasons(cell.key, oncallMember.id).length > 0 : false;
+                  const opInfo = outpatients[cell.key] || {};
+                  const opAmMember = members.find(m => m.id === opInfo.am?.memberId);
+                  const opPmMember = members.find(m => m.id === opInfo.pm?.memberId);
+                  const opAmConflict = opAmMember ? getOutpatientConflictReasons(cell.key, 'am', opAmMember.id).length > 0 : false;
+                  const opPmConflict = opPmMember ? getOutpatientConflictReasons(cell.key, 'pm', opPmMember.id).length > 0 : false;
+                  const isSunOrHol = cell.dow === 0 || !!cell.holiday;
+                  const isToday = cell.key === todayDateString;
+                  const hasAmSlot = MON_FRI.includes(cell.dow) && !cell.holiday && (outpatientSlots.am || []).includes(cell.dow);
+                  const hasPmSlot = MON_FRI.includes(cell.dow) && !cell.holiday && (outpatientSlots.pm || []).includes(cell.dow);
+                  const isSameOpMember = hasAmSlot && hasPmSlot && opAmMember && opPmMember && opAmMember.id === opPmMember.id;
+                  const sameOpConflict = opAmConflict || opPmConflict;
+
+                  return (
+                    <div
+                      key={cell.key}
+                      onClick={() => handleDateTap(cell)}
+                      className={`print-cal-cell min-h-[82px] p-0.5 flex flex-col cursor-pointer active:bg-slate-100 relative overflow-hidden ${isToday ? 'bg-indigo-50/70 ring-2 ring-inset ring-indigo-500' : 'bg-white'}`}
+                    >
+                      <div className="flex items-baseline justify-between px-0.5 leading-none mb-0.5">
+                        <span className={`print-day-num text-[11px] font-bold ${isToday ? 'px-1 py-0.5 rounded bg-indigo-600 text-white' : isSunOrHol ? 'text-rose-600' : cell.dow === 6 ? 'text-blue-600' : 'text-slate-800'}`}>{cell.day}</span>
+                        {cell.holiday && <span className="print-holiday text-[8px] text-rose-500 tracking-tighter leading-none truncate max-w-[34px]">{cell.holiday}</span>}
+                      </div>
+
+                      {/* ===== 通常画面表示（print時は非表示） ===== */}
+                      <div className="no-print flex-1 flex flex-col">
+                        {activeTab === 'leave' && (
+                          <div className="flex flex-col gap-[2px] flex-1">
+                            {Object.entries(dayLeaves).map(([mid, lType]) => {
+                              const mem = members.find(m => m.id === mid);
+                              const typeObj = LEAVE_TYPES.find(t => t.id === lType);
+                              if (!mem || !typeObj) return null;
+                              const displayText = lType === 'ng' ? `${mem.name}定時` : lType === 'jcho' ? `${mem.name}JCHO` : mem.name;
+                              return (
+                                <div key={mid} className="relative w-full h-[13px] flex items-center overflow-hidden rounded-[2px] border border-slate-300/80">
+                                  {typeObj.band !== 'none' && <div className={`absolute ${BAND_MAP[typeObj.band] || ''} ${typeObj.bg} pointer-events-none`} />}
+                                  <span className="relative z-10 text-[8.5px] font-bold text-slate-900 leading-none tracking-tighter px-[1px] whitespace-nowrap">
+                                    {displayText}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {activeTab === 'oncall' && (
+                          <div className="flex-1 flex flex-col justify-center items-center px-0.5">
+                            {oncallMember ? (
+                              <div
+                                className={`w-full py-1 px-0.5 rounded text-center border ${
+                                  ocConflict
+                                    ? 'bg-rose-50 text-rose-900 border-rose-500 ring-1 ring-rose-400'
+                                    : 'bg-indigo-50 text-indigo-950 border-indigo-200'
+                                }`}
+                              >
+                                <div className="text-[10px] font-bold leading-tight tracking-tighter whitespace-nowrap overflow-hidden">
+                                  {ocConflict ? `⚠️${oncallMember.name}` : oncallMember.name}
+                                </div>
+                              </div>
+                            ) : (
+                              targetDays.includes(cell.dow) && !cell.holiday && <span className="text-[8.5px] text-slate-300">未割当</span>
+                            )}
+                          </div>
+                        )}
+
+                        {activeTab === 'outpatient' && (
+                          <div className="flex-1 flex flex-col justify-center gap-1 px-0.5">
+                            {hasAmSlot && (
+                              <div
+                                className={`w-full py-0.5 px-0.5 rounded flex items-center justify-between gap-0.5 border ${
+                                  opAmConflict
+                                    ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                    : opAmMember
+                                    ? 'bg-emerald-50 text-emerald-950 border-emerald-200'
+                                    : 'bg-slate-50 text-slate-300 border-slate-200/60'
+                                }`}
+                              >
+                                <span className="text-[7px] font-extrabold opacity-80 shrink-0">AM</span>
+                                <span className="text-[9px] font-extrabold leading-none tracking-tighter truncate">
+                                  {opAmMember ? (opAmConflict ? `⚠️${opAmMember.name}` : opAmMember.name) : '未'}
+                                </span>
+                              </div>
+                            )}
+                            {hasPmSlot && (
+                              <div
+                                className={`w-full py-0.5 px-0.5 rounded flex items-center justify-between gap-0.5 border ${
+                                  opPmConflict
+                                    ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                    : opPmMember
+                                    ? 'bg-teal-50 text-teal-950 border-teal-200'
+                                    : 'bg-slate-50 text-slate-300 border-slate-200/60'
+                                }`}
+                              >
+                                <span className="text-[7px] font-extrabold opacity-80 shrink-0">PM</span>
+                                <span className="text-[9px] font-extrabold leading-none tracking-tighter truncate">
+                                  {opPmMember ? (opPmConflict ? `⚠️${opPmMember.name}` : opPmMember.name) : '未'}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* ===== PDF・印刷専用表示（選択項目を1枚に自動集約） ===== */}
+                      <div className="hidden print:flex print:flex-col print:flex-1 print:gap-1">
+                        {printOptions.oncall && (
+                          isCombinedPrint ? (
+                            oncallMember ? (
+                              <div className={`print-oncall-compact w-full rounded flex items-center justify-between border ${
+                                ocConflict
+                                  ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                  : 'bg-indigo-50 text-indigo-950 border-indigo-400'
+                              }`}>
+                                <span className="print-oncall-compact-label opacity-80">OC</span>
+                                <span className="print-oncall-compact-name truncate">
+                                  {ocConflict ? `⚠️${oncallMember.name}` : oncallMember.name}
+                                </span>
+                              </div>
+                            ) : null
+                          ) : (
+                            <div className="flex-1 flex flex-col justify-center items-center px-0.5">
+                              {oncallMember && (
+                                <div className={`print-oncall-box w-full rounded text-center border ${
+                                  ocConflict
+                                    ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                    : 'bg-indigo-50 text-indigo-950 border-indigo-300'
+                                }`}>
+                                  <div className="print-oncall-text leading-tight whitespace-nowrap overflow-hidden">
+                                    {ocConflict ? `⚠️${oncallMember.name}` : oncallMember.name}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )
+                        )}
+
+                        {printOptions.outpatient && (hasAmSlot || hasPmSlot) && (
+                          isCombinedPrint ? (
+                            isSameOpMember ? (
+                              <div className={`print-op-compact w-full rounded flex items-center justify-between border ${
+                                sameOpConflict
+                                  ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                  : 'bg-emerald-50 text-emerald-950 border-emerald-400'
+                              }`}>
+                                <span className="print-op-compact-label opacity-85 shrink-0">外来</span>
+                                <span className="print-op-compact-name truncate">
+                                  {sameOpConflict ? `⚠️${opAmMember.name}` : opAmMember.name}
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="flex flex-col gap-0.5">
+                                {hasAmSlot && (
+                                  <div className={`print-op-compact w-full rounded flex items-center justify-between border ${
+                                    opAmConflict
+                                      ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                      : opAmMember
+                                      ? 'bg-emerald-50 text-emerald-950 border-emerald-400'
+                                      : 'bg-slate-50 text-slate-400 border-slate-300'
+                                  }`}>
+                                    <span className="print-op-compact-label opacity-85 shrink-0">外来AM</span>
+                                    <span className="print-op-compact-name truncate">
+                                      {opAmMember ? (opAmConflict ? `⚠️${opAmMember.name}` : opAmMember.name) : '-'}
+                                    </span>
+                                  </div>
+                                )}
+                                {hasPmSlot && (
+                                  <div className={`print-op-compact w-full rounded flex items-center justify-between border ${
+                                    opPmConflict
+                                      ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                      : opPmMember
+                                      ? 'bg-teal-50 text-teal-950 border-teal-400'
+                                      : 'bg-slate-50 text-slate-400 border-slate-300'
+                                  }`}>
+                                    <span className="print-op-compact-label opacity-85 shrink-0">外来PM</span>
+                                    <span className="print-op-compact-name truncate">
+                                      {opPmMember ? (opPmConflict ? `⚠️${opPmMember.name}` : opPmMember.name) : '-'}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          ) : (
+                            <div className="flex-1 flex flex-col justify-center gap-1 px-0.5">
+                              {isSameOpMember ? (
+                                <div className={`print-op-box w-full rounded flex items-center justify-center gap-1.5 border ${
+                                  sameOpConflict
+                                    ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                    : 'bg-emerald-50 text-emerald-950 border-emerald-300'
+                                }`}>
+                                  <span className="print-op-label opacity-85 shrink-0">外来</span>
+                                  <span className="print-op-name leading-none truncate">
+                                    {sameOpConflict ? `⚠️${opAmMember.name}` : opAmMember.name}
+                                  </span>
+                                </div>
+                              ) : (
+                                <>
+                                  {hasAmSlot && (
+                                    <div className={`print-op-box w-full rounded flex items-center justify-between border ${
+                                      opAmConflict
+                                        ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                        : opAmMember
+                                        ? 'bg-emerald-50 text-emerald-950 border-emerald-300'
+                                        : 'bg-slate-50 text-slate-300 border-slate-200'
+                                    }`}>
+                                      <span className="print-op-label opacity-85 shrink-0">外来AM</span>
+                                      <span className="print-op-name leading-none truncate">
+                                        {opAmMember ? (opAmConflict ? `⚠️${opAmMember.name}` : opAmMember.name) : '未'}
+                                      </span>
+                                    </div>
+                                  )}
+                                  {hasPmSlot && (
+                                    <div className={`print-op-box w-full rounded flex items-center justify-between border ${
+                                      opPmConflict
+                                        ? 'bg-rose-50 text-rose-900 border-rose-500'
+                                        : opPmMember
+                                        ? 'bg-teal-50 text-teal-950 border-teal-300'
+                                        : 'bg-slate-50 text-slate-300 border-slate-200'
+                                    }`}>
+                                      <span className="print-op-label opacity-85 shrink-0">外来PM</span>
+                                      <span className="print-op-name leading-none truncate">
+                                        {opPmMember ? (opPmConflict ? `⚠️${opPmMember.name}` : opPmMember.name) : '未'}
+                                      </span>
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          )
+                        )}
+
+                        {printOptions.leave && (
+                          <div className="flex flex-col flex-1">
+                            {Object.entries(dayLeaves).map(([mid, lType]) => {
+                              const mem = members.find(m => m.id === mid);
+                              const typeObj = LEAVE_TYPES.find(t => t.id === lType);
+                              if (!mem || !typeObj) return null;
+                              const displayText = lType === 'ng' ? `${mem.name}定時` : lType === 'jcho' ? `${mem.name}JCHO` : mem.name;
+                              return (
+                                <div
+                                  key={mid}
+                                  className={`${isCombinedPrint ? 'print-leave-row-compact' : 'print-leave-row'} relative w-full flex items-center overflow-hidden rounded-[2px] border border-slate-400`}
+                                >
+                                  {typeObj.band !== 'none' && <div className={`absolute ${BAND_MAP[typeObj.band] || ''} ${typeObj.bg} pointer-events-none`} />}
+                                  <span className={`${isCombinedPrint ? 'print-leave-text-compact' : 'print-leave-text'} relative z-10 text-slate-900 leading-none tracking-tighter whitespace-nowrap`}>
+                                    {displayText}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 通常使用時のみカレンダー直下に常時表示される月間集計パネル */}
+              <div className="no-print mt-2.5 bg-white border border-slate-200 rounded-xl p-2.5 shadow-sm">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-extrabold text-slate-700">
+                    📊 {year}年{month + 1}月 メンバー別状況（リアルタイム集計）
+                  </span>
+                  <span className="text-[10px] font-bold text-slate-400">
+                    OC / 外来 / JCHO
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {members.map(m => {
+                    const st = monthlyStats[m.id] || { oncall: 0, fri: 0, opDays: 0, jcho: 0 };
+                    const statSignature = `${st.oncall}-${st.fri}-${st.opDays}-${st.jcho}`;
+                    return (
+                      <div key={`${m.id}-${statSignature}`} className="flex items-center justify-between bg-slate-50 border border-slate-200/80 rounded-lg px-2 py-1 text-[10.5px]">
+                        <span className="font-extrabold text-slate-800 truncate mr-1">{m.name}</span>
+                        <div className="flex items-center gap-1 shrink-0 font-bold">
+                          <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/60">
+                            OC {st.oncall}<span className="text-[9px] opacity-75">(金{st.fri})</span>
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/60">
+                            外 {st.opDays}日
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-violet-50 text-violet-700 border border-violet-200/60">
+                            JC {st.jcho}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </main>
+          ) : (
+            <main className="no-print p-3 flex-1 space-y-4">
+              {/* 設定サブタブ（5項目） */}
+              <div className="grid grid-cols-5 gap-1 bg-slate-200/80 p-1 rounded-xl">
+                {[
+                  ['auto', 'OC割付'],
+                  ['outpatient', '外来割付'],
+                  ['member', 'メンバー'],
+                  ['backup', '⏱ 復元'],
+                  ['cloud', '☁ 同期']
+                ].map(([k, label]) => (
+                  <button key={k} onClick={() => setSettingsSubTab(k)} className={`py-2 text-[10.5px] font-bold rounded-lg transition ${settingsSubTab === k ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600'}`}>{label}</button>
+                ))}
+              </div>
+
+              {settingsSubTab === 'auto' && (
+                <div className="space-y-4 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm">
+                  <div className="space-y-1.5">
+                    <div className="flex justify-between items-center">
+                      <span className="text-xs font-bold text-slate-700">1. オンコール対象曜日の選択</span>
+                      <div className="flex gap-1">
+                        <button onClick={() => updateTargetDays([1,2,3,4,5])} className="text-[10px] px-2 py-0.5 bg-slate-100 rounded border">平日のみ</button>
+                        <button onClick={() => updateTargetDays([0,1,2,3,4,5,6])} className="text-[10px] px-2 py-0.5 bg-slate-100 rounded border">毎日</button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-7 gap-1">
+                      {WEEKDAYS.map((w, dow) => (
+                        <button key={w} onClick={() => updateTargetDays(p => p.includes(dow) ? p.filter(d => d !== dow) : [...p, dow])} className={`py-2 rounded-lg text-xs font-bold border ${targetDays.includes(dow) ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-500 border-slate-300'}`}>{w}</button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold text-slate-700">2. オンコール担当 ＆ 勤務曜日設定 ({month + 1}月集計)</div>
+                    <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                      {members.map(m => (
+                        <div key={m.id} className="p-2 rounded-lg border border-slate-200 bg-slate-50 flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="flex items-center gap-2 font-bold text-xs cursor-pointer">
+                              <input type="checkbox" checked={m.active} onChange={e => updateMembers(p => p.map(x => x.id === m.id ? { ...x, active: e.target.checked } : x))} className="w-4 h-4 accent-indigo-600" />
+                              <span>{m.name}</span>
+                            </label>
+                            <span className="text-[10px] text-slate-500">今月: OC {monthlyStats[m.id]?.oncall || 0}回 (金:{monthlyStats[m.id]?.fri || 0}) / JCHO:{monthlyStats[m.id]?.jcho || 0}</span>
+                          </div>
+                          <div className="grid grid-cols-7 gap-1">
+                            {WEEKDAYS.map((w, dow) => {
+                              const isWork = (m.workDays || []).includes(dow);
+                              return (
+                                <button key={w} onClick={() => updateMembers(p => p.map(x => x.id !== m.id ? x : { ...x, workDays: (x.workDays || []).includes(dow) ? x.workDays.filter(d => d !== dow) : [...(x.workDays || []), dow] }))} className={`py-1 rounded text-[10px] font-bold border ${isWork ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-400 border-slate-200'}`}>{w}</button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="font-bold text-slate-700">3. 配慮・除外ルール（優先順）</span>
+                      <span className="text-[10px] text-slate-500">▲▼で優先度を並び替え</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {orderedRuleKeys.map((rk, idx) => {
+                        const def = RULE_DEFINITIONS[rk];
+                        if (!def) return null;
+                        const enabled = !!rules[rk];
+                        return (
+                          <div key={rk} className={`flex items-center justify-between gap-2 p-2 rounded-lg border transition ${enabled ? 'bg-white border-indigo-200 shadow-sm' : 'bg-slate-100/70 border-slate-200 opacity-60'}`}>
+                            <label className="flex items-start gap-2 cursor-pointer flex-1 min-w-0">
+                              <input type="checkbox" checked={enabled} onChange={e => updateRules({ ...rules, [rk]: e.target.checked })} className="w-4 h-4 mt-0.5 accent-indigo-600 shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${enabled ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-200 text-slate-500'}`}>優先{idx + 1}</span>
+                                  <span className="font-bold text-slate-800 leading-snug">{def.label}</span>
+                                </div>
+                                <div className="text-[10px] text-slate-400 mt-0.5">{def.desc}</div>
+                              </div>
+                            </label>
+                            <div className="flex flex-col gap-1 shrink-0">
+                              <button type="button" disabled={idx === 0} onClick={() => moveRuleOrder(idx, -1)} className="w-6 h-5 flex items-center justify-center rounded bg-slate-100 border border-slate-300 text-[10px] font-bold text-slate-600 disabled:opacity-30">▲</button>
+                              <button type="button" disabled={idx === orderedRuleKeys.length - 1} onClick={() => moveRuleOrder(idx, 1)} className="w-6 h-5 flex items-center justify-center rounded bg-slate-100 border border-slate-300 text-[10px] font-bold text-slate-600 disabled:opacity-30">▼</button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <button onClick={runAutoAssign} className="w-full py-3 bg-indigo-600 text-white font-bold rounded-xl text-sm shadow-md active:scale-[0.99]">
+                    🔒 この条件で {year}年{month + 1}月 のオンコールを自動割付
+                  </button>
+                </div>
+              )}
+
+              {settingsSubTab === 'outpatient' && (
+                <div className="space-y-4 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm">
+                  <div className="space-y-2">
+                    <span className="text-xs font-bold text-slate-700">1. 外来実施枠の選択（月〜金の午前・午後）</span>
+                    <div className="space-y-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                      {[['am', '午前外来', 'bg-emerald-600 border-emerald-600'], ['pm', '午後外来', 'bg-teal-600 border-teal-600']].map(([slotKey, label, activeCls]) => (
+                        <div key={slotKey} className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-slate-700 w-16 shrink-0">{label}</span>
+                          <div className="grid grid-cols-5 gap-1 flex-1">
+                            {MON_FRI.map(dow => {
+                              const active = (outpatientSlots[slotKey] || []).includes(dow);
+                              return (
+                                <button
+                                  key={dow}
+                                  onClick={() => updateOutpatientSlots(p => {
+                                    const cur = p[slotKey] || [];
+                                    return { ...p, [slotKey]: cur.includes(dow) ? cur.filter(d => d !== dow) : [...cur, dow] };
+                                  })}
+                                  className={`py-1.5 rounded-lg text-xs font-bold border ${active ? `${activeCls} text-white` : 'bg-white text-slate-400 border-slate-300'}`}
+                                >
+                                  {WEEKDAYS[dow]}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="text-xs font-bold text-slate-700">2. 各人員の外来担当可能曜日（オンコールとは独立設定）</div>
+                    <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                      {members.map(m => (
+                        <div key={m.id} className="p-2 rounded-lg border border-slate-200 bg-slate-50 flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between">
+                            <label className="flex items-center gap-2 font-bold text-xs cursor-pointer">
+                              <input type="checkbox" checked={m.outpatientActive !== false} onChange={e => updateMembers(p => p.map(x => x.id === m.id ? { ...x, outpatientActive: e.target.checked } : x))} className="w-4 h-4 accent-emerald-600" />
+                              <span>{m.name}</span>
+                            </label>
+                            <span className="text-[10px] text-slate-500">今月外来: {monthlyStats[m.id]?.opDays || 0}日 ({monthlyStats[m.id]?.opSlots || 0}コマ)</span>
+                          </div>
+                          <div className="grid grid-cols-5 gap-1">
+                            {MON_FRI.map(dow => {
+                              const isOpDay = (m.outpatientDays || []).includes(dow);
+                              return (
+                                <button
+                                  key={dow}
+                                  onClick={() => updateMembers(p => p.map(x => x.id !== m.id ? x : { ...x, outpatientDays: (x.outpatientDays || []).includes(dow) ? x.outpatientDays.filter(d => d !== dow) : [...(x.outpatientDays || []), dow] }))}
+                                  className={`py-1 rounded text-[10px] font-bold border ${isOpDay ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-400 border-slate-200'}`}
+                                >
+                                  {WEEKDAYS[dow]}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="bg-emerald-50/70 p-2.5 rounded-xl border border-emerald-200 text-[11px] text-emerald-900 space-y-1">
+                    <div className="font-bold">🩺 外来自動振り分けルール</div>
+                    <ul className="list-disc list-inside text-[10px] text-emerald-800 space-y-0.5">
+                      <li>全休・JCHOは終日、午前休・時間休は午前、午後休・時間休は午後から自動除外</li>
+                      <li>特定の曜日に偏らないよう均等化</li>
+                      <li>午前・午後の両枠がある曜日（月・金など）の通し担当回数が特定メンバーに偏らないよう抑制</li>
+                      <li>同日の午前・午後は同一メンバーが通しで担当し、同じ週での複数日担当を極力回避</li>
+                    </ul>
+                  </div>
+
+                  <button onClick={runOutpatientAutoAssign} className="w-full py-3 bg-emerald-600 text-white font-bold rounded-xl text-sm shadow-md active:scale-[0.99]">
+                    🔒 この条件で {year}年{month + 1}月 の外来を自動割付
+                  </button>
+                </div>
+              )}
+
+              {settingsSubTab === 'member' && (
+                <div className="space-y-3 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm">
+                  <div className="text-xs font-bold text-slate-700">メンバー登録・名前編集</div>
+                  <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
+                    {members.map((m, idx) => (
+                      <div key={m.id} className="p-2.5 border border-slate-200 rounded-xl flex items-center gap-2 bg-slate-50">
+                        <span className="text-xs font-bold text-slate-400 w-5">{idx + 1}.</span>
+                        <input type="text" value={m.name} onChange={e => updateMembers(p => p.map(x => x.id === m.id ? { ...x, name: e.target.value } : x))} className="flex-1 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-bold bg-white" />
+                        <button onClick={() => updateMembers(p => p.filter(x => x.id !== m.id))} className="text-xs text-rose-600 font-bold px-2.5 py-1.5 bg-rose-50 rounded-lg border border-rose-200">削除</button>
+                      </div>
+                    ))}
+                  </div>
+                  <button onClick={() => updateMembers(p => [...p, { id: 'm' + Date.now(), name: `メンバー${p.length + 1}`, active: true, workDays: [1,2,3,4,5], outpatientActive: true, outpatientDays: [1,2,3,4,5] }])} className="w-full py-2.5 bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-300">＋ メンバー追加</button>
+                </div>
+              )}
+
+              {/* ⏱ 自動＆手動バックアップ・日付指定復元サブタブ */}
+              {settingsSubTab === 'backup' && (
+                <div className="space-y-4 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm text-xs">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="font-extrabold text-slate-800 text-sm">⏱ 日次バックアップ＆復元</div>
+                      <div className="text-[10.5px] text-slate-500 mt-0.5">1日1回自動でスナップショットが保存されます（最大30日分）</div>
+                    </div>
+                    <button
+                      onClick={() => createBackupSnapshot(getTodayDateString(), { members, leaves, oncalls, outpatients, outpatientSlots, targetDays, rules }, false)}
+                      className="px-2.5 py-1.5 bg-indigo-600 text-white font-bold rounded-lg shadow-sm active:scale-95 shrink-0"
+                    >
+                      ＋ 今すぐ保存
+                    </button>
+                  </div>
+
+                  <div className="space-y-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                    <div className="font-bold text-slate-700">📅 保存済みバックアップ一覧（日付を指定して復元）</div>
+                    {sortedBackupKeys.length === 0 ? (
+                      <div className="text-slate-400 py-3 text-center">まだバックアップがありません</div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                        {sortedBackupKeys.map(dateKey => {
+                          const bk = backups[dateKey];
+                          const ocDaysCount = Object.keys(bk?.data?.oncalls || {}).length;
+                          const opDaysCount = Object.keys(bk?.data?.outpatients || {}).length;
+                          return (
+                            <div key={dateKey} className="flex items-center justify-between bg-white p-2.5 rounded-xl border border-slate-200 shadow-sm">
+                              <div>
+                                <div className="font-extrabold text-slate-800 text-xs">{dateKey}</div>
+                                <div className="text-[10px] text-slate-400">
+                                  保存時刻: {bk.savedAt || '-'} （OC:{ocDaysCount}日 / 外来:{opDaysCount}日）
+                                </div>
+                              </div>
+                              <button
+                                onClick={() => restoreFromBackup(dateKey)}
+                                className="px-3 py-1.5 bg-amber-500 text-white font-extrabold rounded-lg text-[11px] shadow-sm active:scale-95"
+                              >
+                                この日に戻す
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                    <div className="font-bold text-slate-700">💾 バックアップファイルの保存・読み込み</div>
+                    <p className="text-[10.5px] text-slate-500">端末内にJSONファイルとしてダウンロードしたり、ファイルを選択して復元できます。</p>
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        onClick={downloadBackupFile}
+                        className="py-2 px-2 bg-slate-800 text-white font-bold rounded-xl text-center shadow-sm active:scale-95"
+                      >
+                        ⬇ ファイル保存
+                      </button>
+                      <label className="py-2 px-2 bg-white text-slate-700 border border-slate-300 font-bold rounded-xl text-center cursor-pointer shadow-sm active:bg-slate-100">
+                        ⬆ ファイル復元
+                        <input type="file" accept=".json" onChange={handleImportBackupFile} className="hidden" />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {settingsSubTab === 'cloud' && (
+                <div className="space-y-3 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-800">リアルタイム共有ステータス</span>
+                    {syncStatus === 'connected' && <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 font-bold rounded-full">🟢 クラウド同期中</span>}
+                    {syncStatus === 'local' && <span className="px-2 py-0.5 bg-slate-100 text-slate-700 font-bold rounded-full">⚪ この端末のみ</span>}
+                    {syncStatus === 'error' && <span className="px-2 py-0.5 bg-rose-100 text-rose-700 font-bold rounded-full">🔴 接続エラー</span>}
+                  </div>
+                  {syncErrorDetail && <div className="p-2 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-[11px]">{syncErrorDetail}</div>}
+                  <p className="text-slate-600">Firebase（<code className="bg-slate-100 px-1 rounded">pto-oncall-calendar</code>）が組み込み済みのため自動でリアルタイム同期されます。</p>
+                  <textarea rows={4} value={customConfigText} onChange={e => setCustomConfigText(e.target.value)} placeholder="別のFirebase設定に上書きする場合のみ貼り付け" className="w-full font-mono text-[11px] p-2.5 border border-slate-300 rounded-xl bg-slate-50" />
+                  <div className="flex gap-2">
+                    <button onClick={saveCustomFirebaseConfig} className="flex-1 py-2.5 bg-indigo-600 text-white font-bold rounded-xl">設定を上書き保存</button>
+                    {localStorage.getItem('oncall_firebase_config_raw') && <button onClick={clearCustomFirebaseConfig} className="px-3 py-2.5 bg-slate-100 text-slate-600 font-bold rounded-xl border">解除</button>}
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-bold text-slate-700">アプリの更新・再読み込み</div>
+                  <div className="text-[10px] text-slate-400">データは保持されたまま最新版を取得します</div>
+                </div>
+                <button onClick={() => window.location.reload()} className="px-3 py-2 bg-slate-100 text-slate-700 rounded-xl text-xs font-bold border border-slate-300">🔄 最新版を取得</button>
+              </div>
+            </main>
+          )}
+
+          {/* 日付タップモーダル */}
+          {selectedDateKey && (
+            <div className="no-print fixed inset-0 bg-black/50 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4" onClick={() => { setSelectedDateKey(null); setSwapCandidates(null); }}>
+              <div className="bg-white w-full max-w-md rounded-t-2xl sm:rounded-2xl p-4 max-h-[92vh] overflow-y-auto space-y-4 shadow-2xl" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-base font-extrabold text-slate-800">{selectedDateKey}</span>
+                    {HOLIDAYS_JP[selectedDateKey] && <span className="text-[11px] font-bold px-2 py-0.5 bg-rose-100 text-rose-700 rounded-full">{HOLIDAYS_JP[selectedDateKey]}</span>}
+                  </div>
+                  <button onClick={() => { setSelectedDateKey(null); setSwapCandidates(null); }} className="w-7 h-7 flex items-center justify-center rounded-full bg-slate-100 text-slate-500 font-bold text-xs">✕</button>
+                </div>
+
+                {/* 確認画面 */}
+                <div className="bg-slate-100/90 rounded-2xl p-3.5 border-2 border-slate-200 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-slate-700 bg-white px-2.5 py-1 rounded-full border border-slate-200 shadow-sm">📋 現在の登録状況（確認・解除）</span>
+                    <span className="text-[11px] font-bold text-slate-500">{Object.keys(leaves[selectedDateKey] || {}).length}件</span>
+                  </div>
+
+                  {Object.keys(leaves[selectedDateKey] || {}).length === 0 ? (
+                    <div className="text-xs text-slate-400 bg-white/80 rounded-xl py-2.5 text-center border border-dashed border-slate-300">登録されている休暇・予定はありません</div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {Object.entries(leaves[selectedDateKey] || {}).map(([mid, lType]) => {
+                        const mem = members.find(m => m.id === mid);
+                        const tObj = LEAVE_TYPES.find(t => t.id === lType);
+                        if (!mem || !tObj) return null;
+                        return (
+                          <div key={mid} className="flex items-center justify-between bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-sm">
+                            <div className="flex items-center gap-2">
+                              <span className="font-extrabold text-xs text-slate-800">{mem.name}</span>
+                              <span className={`text-[11px] px-2 py-0.5 rounded-md border font-bold ${tObj.badge}`}>{tObj.label}</span>
+                            </div>
+                            <button onClick={() => removeLeaveEntry(selectedDateKey, mid)} className="text-[11px] text-rose-600 font-bold px-2.5 py-0.5 bg-rose-50 border border-rose-200 rounded-lg">🔒 削除</button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* オンコール＆外来 手動変更・交替提案 */}
+                  <div className="pt-2.5 border-t border-slate-200/80 space-y-2">
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-extrabold text-indigo-800">📞 オンコール</span>
+                        {oncalls[selectedDateKey]?.locked && <span className="text-[10px] font-bold px-1.5 py-0.5 bg-indigo-100 text-indigo-700 rounded">固定中</span>}
+                        {(() => {
+                          const ocMid = oncalls[selectedDateKey]?.memberId;
+                          const reasons = getOncallConflictReasons(selectedDateKey, ocMid);
+                          if (reasons.length === 0) return null;
+                          const mem = members.find(m => m.id === ocMid);
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => showConflictDetailDialog(e, `${selectedDateKey} オンコール（${mem?.name || ''}）`, reasons)}
+                              className="text-[10px] font-bold px-1.5 py-0.5 bg-rose-100 text-rose-700 rounded border border-rose-300 underline decoration-dotted active:scale-95"
+                            >
+                              ⚠️干渉内容を見る
+                            </button>
+                          );
+                        })()}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <select
+                          key={`${selectedDateKey}-${oncalls[selectedDateKey]?.memberId || 'empty'}`}
+                          value={oncalls[selectedDateKey]?.memberId || ''}
+                          onChange={e => handleManualOncallChange(selectedDateKey, e.target.value)}
+                          className="text-xs border border-indigo-200 rounded-lg px-2 py-1 bg-white font-bold text-slate-800 shadow-sm"
+                        >
+                          <option value="">未割当</option>
+                          {members.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
+                        </select>
+                        {oncalls[selectedDateKey]?.memberId && (
+                          <button
+                            type="button"
+                            onClick={() => handleRequestOncallSwap(selectedDateKey)}
+                            className="px-2 py-1 text-[11px] font-extrabold bg-indigo-600 text-white rounded-lg shadow-sm active:scale-95 flex items-center gap-0.5"
+                            title="近場で休暇に影響なく交替できる候補日を表示"
+                          >
+                            🔄 交替
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 交替候補日の提案リスト表示エリア */}
+                    {swapCandidates !== null && (
+                      <div className="bg-indigo-50/90 border border-indigo-200 rounded-xl p-2.5 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-extrabold text-indigo-900">
+                            🔄 休暇に影響なく交替できる近場の候補日
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSwapCandidates(null)}
+                            className="text-[10px] font-bold text-slate-500 px-1.5 py-0.5 bg-white rounded border border-slate-200"
+                          >
+                            閉じる
+                          </button>
+                        </div>
+                        {swapCandidates.length === 0 ? (
+                          <div className="text-[11px] text-slate-500 bg-white rounded-lg p-2 text-center">
+                            今月内で双方の休暇・勤務曜日に干渉せず交替できる候補日は見つかりませんでした
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                            {swapCandidates.slice(0, 8).map(cand => (
+                              <div key={cand.dateKey} className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-lg border border-indigo-100 shadow-sm">
+                                <div className="flex items-center gap-2 text-xs">
+                                  <span className="font-extrabold text-slate-800">
+                                    {month + 1}/{cand.day}({WEEKDAYS[cand.dow]})
+                                  </span>
+                                  <span className="font-bold text-indigo-700">{cand.memberName}</span>
+                                  <span className="text-[10px] text-slate-400">({cand.diffDays}日差)</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => executeOncallSwap(cand)}
+                                  className="px-2.5 py-1 bg-indigo-600 text-white text-[10.5px] font-extrabold rounded-md shadow-sm active:scale-95"
+                                >
+                                  ここで交替
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      {[['am', '🩺 午前外来'], ['pm', '🩺 午後外来']].map(([slotKey, label]) => {
+                        const curMid = outpatients[selectedDateKey]?.[slotKey]?.memberId;
+                        const reasons = getOutpatientConflictReasons(selectedDateKey, slotKey, curMid);
+                        const isConf = reasons.length > 0;
+                        const mem = members.find(m => m.id === curMid);
+                        return (
+                          <div key={slotKey} className={`bg-white p-2 rounded-xl border flex flex-col gap-1 ${isConf ? 'border-rose-400 bg-rose-50/40' : 'border-emerald-200'}`}>
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-extrabold text-emerald-800">{label}</span>
+                              {isConf ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => showConflictDetailDialog(e, `${selectedDateKey} ${label}（${mem?.name || ''}）`, reasons)}
+                                  className="text-[9px] font-bold px-1.5 py-0.5 bg-rose-100 text-rose-700 rounded border border-rose-300 underline decoration-dotted"
+                                >
+                                  ⚠️詳細
+                                </button>
+                              ) : (
+                                outpatients[selectedDateKey]?.[slotKey]?.locked && <span className="text-[9px] font-bold px-1 bg-emerald-100 text-emerald-700 rounded">固定</span>
+                              )}
+                            </div>
+                            <select
+                              value={curMid || ''}
+                              onChange={e => handleManualOutpatientChange(selectedDateKey, slotKey, e.target.value)}
+                              className="text-xs border border-slate-200 rounded-lg px-1.5 py-1 bg-slate-50 font-bold text-slate-800"
+                            >
+                              <option value="">未割当</option>
+                              {members.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 境界線 */}
+                <div className="relative flex items-center py-0.5">
+                  <div className="flex-grow border-t-2 border-dashed border-rose-200"></div>
+                  <span className="shrink-0 mx-2 px-3 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-[11px] font-extrabold text-rose-700">▼ 新規登録・上書きはこちら ▼</span>
+                  <div className="flex-grow border-t-2 border-dashed border-rose-200"></div>
+                </div>
+
+                {/* 新規登録画面 */}
+                <div className="bg-rose-50/50 rounded-2xl p-3.5 border-2 border-rose-200/80 space-y-3">
+                  <span className="inline-block text-xs font-extrabold text-rose-800 bg-white px-2.5 py-1 rounded-full border border-rose-200 shadow-sm">✏️ 休暇・JCHO・オンコール不可の新規登録</span>
+
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold text-slate-700">1. メンバーを選択</div>
+                    <div className="grid grid-cols-4 gap-1.5">
+                      {members.map(m => (
+                        <button key={m.id} onClick={() => setFormMemberId(m.id)} className={`py-2 px-1 rounded-xl text-xs font-bold border transition ${formMemberId === m.id ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-white text-slate-700 border-slate-300'}`}>{m.name}</button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold text-slate-700">2. 種別を選択</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {LEAVE_TYPES.map(t => (
+                        <button key={t.id} onClick={() => setFormLeaveType(t.id)} className={`py-2 px-2.5 rounded-xl text-xs font-bold border text-left transition ${formLeaveType === t.id ? 'ring-2 ring-rose-500 bg-white border-rose-500 text-rose-900 shadow-sm' : 'bg-white border-slate-300 text-slate-700'}`}>{t.label}</button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button onClick={saveLeaveAndClose} className="w-full py-3 bg-rose-600 text-white font-extrabold rounded-xl text-sm shadow-md active:scale-[0.99]">この内容で登録して閉じる</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* PINコードロック解除モーダル */}
+          {pinModal && (
+            <div className="no-print fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-4" onClick={() => { setPinModal(null); setPinInput(''); setPinError(''); }}>
+              <form onSubmit={handleVerifyPin} className="bg-white w-full max-w-xs rounded-2xl p-4 space-y-3.5 shadow-2xl border border-slate-200" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                  <div className="text-sm font-extrabold text-slate-800">🔒 ロック解除（{pinModal.actionLabel}）</div>
+                  <button type="button" onClick={() => { setPinModal(null); setPinInput(''); setPinError(''); }} className="w-6 h-6 flex items-center justify-center rounded-full bg-slate-100 text-slate-500 font-bold text-xs">✕</button>
+                </div>
+
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-2.5 text-xs font-extrabold text-amber-950 leading-relaxed">
+                  誤作動防止のためロックされています。管理者に連絡してください。
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-[11px] font-bold text-slate-600">
+                    PINコード
+                  </label>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={4}
+                    autoFocus
+                    value={pinInput}
+                    onChange={e => {
+                      setPinInput(e.target.value.replace(/\D/g, '').slice(0, 4));
+                      if (pinError) setPinError('');
+                    }}
+                    className="w-full text-center text-xl font-black tracking-[0.45em] py-2 px-3 border-2 border-slate-300 focus:border-indigo-600 rounded-xl bg-slate-50 outline-none"
+                  />
+                  {pinError && (
+                    <div className="text-[11px] font-bold text-rose-600 pt-0.5">{pinError}</div>
+                  )}
+                </div>
+
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => { setPinModal(null); setPinInput(''); setPinError(''); }}
+                    className="flex-1 py-2.5 bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-300"
+                  >
+                    キャンセル
+                  </button>
+                  <button
+                    type="submit"
+                    className="flex-1 py-2.5 bg-indigo-600 text-white font-extrabold rounded-xl text-xs shadow-sm active:scale-[0.99]"
+                  >
+                    解除して実行
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {/* PDF出力項目選択モーダル */}
+          {pdfModalOpen && (
+            <div className="no-print fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={() => setPdfModalOpen(false)}>
+              <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-4 shadow-2xl" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
+                  <div className="text-sm font-extrabold text-slate-800">📄 PDF出力・印刷項目の選択</div>
+                  <button onClick={() => setPdfModalOpen(false)} className="w-7 h-7 flex items-center justify-center rounded-full bg-slate-100 text-slate-500 font-bold text-xs">✕</button>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-600">{year}年{month + 1}月の出力内容</span>
+                    <button
+                      type="button"
+                      onClick={() => setPrintOptions({ leave: true, oncall: true, outpatient: true })}
+                      className="text-[11px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200"
+                    >
+                      すべて選択
+                    </button>
+                  </div>
+
+                  {[
+                    ['leave', '📅 有給休暇・JCHO・定時', '休暇帯・JCHO・オンコール不可を表示', 'accent-rose-600 border-rose-200 bg-rose-50/60'],
+                    ['oncall', '📞 オンコール担当', '各日のオンコール担当者を表示', 'accent-indigo-600 border-indigo-200 bg-indigo-50/60'],
+                    ['outpatient', '🩺 外来担当（午前・午後）', '午前・午後の外来担当者を表示', 'accent-emerald-600 border-emerald-200 bg-emerald-50/60']
+                  ].map(([key, title, desc, activeStyle]) => {
+                    const checked = !!printOptions[key];
+                    return (
+                      <label
+                        key={key}
+                        className={`flex items-start gap-2.5 p-2.5 rounded-xl border-2 cursor-pointer transition ${
+                          checked ? activeStyle : 'border-slate-200 bg-white'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={e => setPrintOptions(prev => ({ ...prev, [key]: e.target.checked }))}
+                          className="w-4 h-4 mt-0.5 shrink-0"
+                        />
+                        <div>
+                          <div className="text-xs font-extrabold text-slate-800">{title}</div>
+                          <div className="text-[10.5px] text-slate-500 mt-0.5">{desc}</div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 text-[11px] text-slate-600">
+                  {selectedPrintCount === 0 ? (
+                    <span className="text-rose-600 font-bold">出力する項目を1つ以上選択してください。</span>
+                  ) : isCombinedPrint ? (
+                    <span>選択した <strong>{selectedPrintCount}項目</strong> を自動的に<strong>1枚のカレンダー</strong>へ集約して出力します。</span>
+                  ) : (
+                    <span><strong>{printTitleLabel}</strong> を見やすい拡大レイアウトで出力します。</span>
+                  )}
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPdfModalOpen(false)}
+                    className="flex-1 py-2.5 bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-300"
+                  >
+                    キャンセル
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedPrintCount === 0}
+                    onClick={executeExportPDF}
+                    className="flex-1 py-2.5 bg-slate-800 text-white font-extrabold rounded-xl text-xs shadow-sm disabled:opacity-40 active:scale-[0.99]"
+                  >
+                    📄 PDF出力・印刷
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* カスタム通知・確認ダイアログ */}
+          {dialog && (
+            <div className="no-print fixed inset-0 bg-black/55 z-[60] flex items-center justify-center p-4" onClick={() => setDialog(null)}>
+              <div className="bg-white w-full max-w-sm rounded-2xl p-4 space-y-3.5 shadow-2xl border border-slate-200" onClick={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                  <div className="text-sm font-extrabold text-slate-800">{dialog.title}</div>
+                  <button onClick={() => setDialog(null)} className="w-6 h-6 flex items-center justify-center rounded-full bg-slate-100 text-slate-500 font-bold text-xs">✕</button>
+                </div>
+
+                <div className="space-y-2 text-xs text-slate-700 leading-relaxed">
+                  {dialog.subtitle && (
+                    <div className="font-extrabold text-slate-800 bg-slate-100 px-2.5 py-1.5 rounded-lg">
+                      {dialog.subtitle}
+                    </div>
+                  )}
+                  {dialog.items && dialog.items.length > 0 && (
+                    <ul className="list-disc list-inside space-y-1 bg-rose-50/70 border border-rose-200 rounded-xl p-2.5 text-rose-900 font-bold">
+                      {dialog.items.map((item, i) => <li key={i}>{item}</li>)}
+                    </ul>
+                  )}
+                  {dialog.message && (
+                    <div className="whitespace-pre-line font-medium text-slate-700 px-0.5">
+                      {dialog.message}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex gap-2 pt-1">
+                  {dialog.type === 'confirm' ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setDialog(null)}
+                        className="flex-1 py-2.5 bg-slate-100 text-slate-700 font-bold rounded-xl text-xs border border-slate-300"
+                      >
+                        キャンセル
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const cb = dialog.onConfirm;
+                          setDialog(null);
+                          if (cb) cb();
+                        }}
+                        className={`flex-1 py-2.5 text-white font-extrabold rounded-xl text-xs shadow-sm active:scale-[0.99] ${dialog.confirmColor || 'bg-rose-600'}`}
+                      >
+                        {dialog.confirmLabel || 'OK'}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDialog(null)}
+                      className="w-full py-2.5 bg-slate-800 text-white font-extrabold rounded-xl text-xs shadow-sm active:scale-[0.99]"
+                    >
+                      閉じる
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 下部4タブナビゲーション */}
+          <nav className="no-print fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 z-30">
+            <div className="max-w-md mx-auto grid grid-cols-4 h-14">
+              {[
+                ['leave', '📅', '有給休暇', 'text-rose-600'],
+                ['oncall', '📞', 'オンコール', 'text-indigo-600'],
+                ['outpatient', '🩺', '外来', 'text-emerald-600'],
+                ['settings', '⚙', '設定', 'text-slate-900']
+              ].map(([id, icon, label, activeColor]) => (
+                <button key={id} onClick={() => setActiveTab(id)} className={`flex flex-col items-center justify-center gap-0.5 transition ${activeTab === id ? `${activeColor} font-extrabold` : 'text-slate-400 font-bold'}`}>
+                  <span className="text-base leading-none">{icon}</span>
+                  <span className="text-[10px]">{label}</span>
+                </button>
+              ))}
+            </div>
+          </nav>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
