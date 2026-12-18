@@ -20,10 +20,24 @@
 
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-tap-highlight-color: transparent; overscroll-behavior-y: none; }
-    @keyframes slideFromRight { 0% { transform: translateX(48px); opacity: 0.25; } 100% { transform: translateX(0); opacity: 1; } }
-    @keyframes slideFromLeft { 0% { transform: translateX(-48px); opacity: 0.25; } 100% { transform: translateX(0); opacity: 1; } }
-    .anim-slide-next { animation: slideFromRight 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
-    .anim-slide-prev { animation: slideFromLeft 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+    @keyframes slideFromRight {
+      0% { transform: translate3d(24px, 0, 0) scale(0.992); opacity: 0; }
+      45% { opacity: 0.85; }
+      100% { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+    }
+    @keyframes slideFromLeft {
+      0% { transform: translate3d(-24px, 0, 0) scale(0.992); opacity: 0; }
+      45% { opacity: 0.85; }
+      100% { transform: translate3d(0, 0, 0) scale(1); opacity: 1; }
+    }
+    .anim-slide-next {
+      animation: slideFromRight 0.32s cubic-bezier(0.16, 1, 0.3, 1) both;
+      will-change: transform, opacity;
+    }
+    .anim-slide-prev {
+      animation: slideFromLeft 0.32s cubic-bezier(0.16, 1, 0.3, 1) both;
+      will-change: transform, opacity;
+    }
 
     /* PDF・印刷時の視認性大幅アップ専用スタイル */
     @media print {
@@ -533,8 +547,11 @@
       const todayDateString = getTodayDateString();
 
       const changeMonth = (delta) => {
-        setSlideAnim(p => ({ dir: delta > 0 ? 'next' : 'prev', seq: p.seq + 1 }));
-        setCurrentDate(new Date(year, month + delta, 1));
+        const dir = delta > 0 ? 'next' : 'prev';
+        setSlideAnim(p => ({ dir, seq: p.seq + 1 }));
+        requestAnimationFrame(() => {
+          setCurrentDate(new Date(year, month + delta, 1));
+        });
       };
 
       const handleTouchStart = (e) => { touchStartX.current = e.touches[0].clientX; touchStartY.current = e.touches[0].clientY; didSwipeRef.current = false; };
@@ -542,7 +559,7 @@
         if (touchStartX.current === null) return;
         const dx = e.changedTouches[0].clientX - touchStartX.current;
         const dy = e.changedTouches[0].clientY - touchStartY.current;
-        if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) { didSwipeRef.current = true; changeMonth(dx < 0 ? 1 : -1); }
+        if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.35) { didSwipeRef.current = true; changeMonth(dx < 0 ? 1 : -1); }
         touchStartX.current = null; touchStartY.current = null;
       };
 
